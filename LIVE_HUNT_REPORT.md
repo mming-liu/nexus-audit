@@ -298,6 +298,23 @@
 | 256 | MyProject-SDAgent | authz | ToolDefinitionController.test | **UNKNOWN** | — | UNVERIFIED_WILD_AUTHZ: 无兄弟鉴权反差且非 /admin 入口，野仓模式不直接进 A | — |
 | 257 | MyProject-SDAgent | authz | ToolDefinitionController.update | **UNKNOWN** | — | UNVERIFIED_WILD_AUTHZ: 无兄弟鉴权反差且非 /admin 入口，野仓模式不直接进 A | — |
 
+### 高敏写接口雷达（仅 `UNVERIFIED_WILD_AUTHZ`，不计入 A）
+
+> 只读视图：与板块 B 同源 records，不改变 A/B 分板与 `by_status` 计数。
+> 关键词权重：delete/remove/assign/grant/role/perm/admin/password/reset > upload/install/import/export > config/save/updateStatus；
+> `r90` = 90 − HEAD 距今天数（0–90，越大越新）；每仓最多 5 条。
+
+- CordysCRM / ApprovalCommentController.delete / backend/crm/src/main/java/cn/cordys/crm/approval/controller/ApprovalCommentController.java:53 / r90=89.1
+- CordysCRM / ClueController.batchDelete / backend/crm/src/main/java/cn/cordys/crm/clue/controller/ClueController.java:175 / r90=89.1
+- CordysCRM / ContractPaymentRecordController.batchDelete / backend/crm/src/main/java/cn/cordys/crm/contract/controller/ContractPaymentRecordController.java:124 / r90=89.1
+- CordysCRM / CustomerContactController.batchDelete / backend/crm/src/main/java/cn/cordys/crm/customer/controller/CustomerContactController.java:162 / r90=89.1
+- CordysCRM / FollowUpPlanCommentController.delete / backend/crm/src/main/java/cn/cordys/crm/follow/controller/FollowUpPlanCommentController.java:59 / r90=89.1
+- MyProject-SDAgent / AdminKnowledgeController.deleteUrlImport / backend/src/main/java/com/shandong/policyagent/controller/AdminKnowledgeController.java:424 / r90=71.3
+- MyProject-SDAgent / AdminKnowledgeController.deleteUrlImportItem / backend/src/main/java/com/shandong/policyagent/controller/AdminKnowledgeController.java:485 / r90=71.3
+- MyProject-SDAgent / AdminKnowledgeController.deleteDocument / backend/src/main/java/com/shandong/policyagent/controller/AdminKnowledgeController.java:258 / r90=71.3
+- MyProject-SDAgent / AdminKnowledgeController.deleteFolder / backend/src/main/java/com/shandong/policyagent/controller/AdminKnowledgeController.java:99 / r90=71.3
+- MyProject-SDAgent / AdminKnowledgeController.rejectUrlImport / backend/src/main/java/com/shandong/policyagent/controller/AdminKnowledgeController.java:408 / r90=71.3
+
 ## 对账
 
 | 板块 | 行数 |

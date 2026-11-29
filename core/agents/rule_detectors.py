@@ -1088,8 +1088,12 @@ _MP_CONCAT_EXIT_RE = re.compile(
 # 才算注入面；`service.apply(event)` 的 event 是业务对象，不算。
 _MP_BARE_ARG_RE = re.compile(
     r"\.(?:apply|last|inSql|orderBySql)\s*\(\s*([A-Za-z_]\w*)\s*\)")
-# JPA 的手写查询入口：`entityManager.createQuery(jpql)` / `createNativeQuery(sql)`。
-# 它就是 JPQL 世界的 `prepareStatement` —— 传进去的是**语句文本**，不是参数，
+# JPA / ORM / DSL 的手写查询入口：
+#   `entityManager.createQuery(jpql)` / `createNativeQuery(sql)`（JPA / Hibernate）
+#   `session.createSQLQuery(sql)`（Hibernate 原生 SQL）
+#   `Application.createQueryNoFilter(sql)`（rebuild 的 AjQL/persist4j 查询 API）
+#   `createCustomQuery(sql)`（业务自定义 DSL 查询）
+# 它们与 `prepareStatement` 同构：传进去的是**语句文本**，不是参数，
 # 所以判据与 prepareStatement 完全同构：先回溯源变量，再看文本里有没有拼接。
 #
 # JavaSecLab `JPAController` 给了三个对照样本：
@@ -1098,8 +1102,23 @@ _MP_BARE_ARG_RE = re.compile(
 #     safe  jpql = "... s.username = :username" + setParameter → 绑定 ⇒ 安全
 # 三条此前全部退回模型（判据只认 prepareStatement），模型对 JPQL 的
 # 命名参数与字符串拼接最容易看反 —— 这正是"规则能确定性判定就别交模型"的场景。
+#
+# M491：rebuild `ProjectTaskController.taskList`（CVE-2026-129872）用的是
+# `Application.createQueryNoFilter(countSql)`，旧词表只有 createQuery /
+# createNativeQuery，整类 AjQL 查询连 sink 都识别不到。
+#
+# **两条正则分工**：
+#   · `SQLI_JPA_QUERY_RE` 仍只覆盖 JPQL 世界的 createQuery / createNativeQuery
+#     —— 它的下游分支（`_resolve_sql_var` + `SQLI_CONCAT_RE`）是按 JPQL
+#     绑定参数写的，把 AjQL 的 `"..." + "..."` 跨行字面量也当成拼接注入，
+#     会把 rebuild 里一堆 `... where x = ?` + setParameter 误判（11-28 复扫
+#     实测 +12 条假 A）。
+#   · `SQLI_QUERY_BUILDER_RE` 覆盖全部查询构建器，供 M491 的拼接判据用。
 SQLI_JPA_QUERY_RE = re.compile(
     r"\.\s*create(?:Native)?Query\s*\(\s*([^;]{0,200})", re.I)
+SQLI_QUERY_BUILDER_RE = re.compile(
+    r"\.\s*create(?:QueryNoFilter|NativeQuery|SQLQuery|CustomQuery|Query)\s*"
+    r"\(\s*([^;]{0,200})", re.I)
 # 字符串拼接：`"..." + 变量` 或 `变量 + "..."`
 SQLI_CONCAT_RE = re.compile(
     r'"[^"]*"\s*\+|\+\s*"[^"]*"')
@@ -1377,6 +1396,10 @@ def _sql_constant_prefix_param_query(body: str) -> bool:
     拼接两端都是字面量，动态值全部走 `.setParameter(...)` 绑定 —— 参数化
     查询，不是注入。只认"变量=纯字面量 + 片段=纯字面量 + 链上立即 setParameter"
     三条件同时成立；任何一段掺入变量就退回原判。
+
+    M491：sink 词表与 `SQLI_JPA_QUERY_RE` 同步 —— `createQueryNoFilter` /
+    `createNativeQuery` / `createSQLQuery` / `createCustomQuery` 的同类
+    参数化写法也必须继续豁免，否则新纳入的 sink 会把 safe 样本判成注入。
     """
     if ".setParameter(" not in body:
         return False
@@ -1386,7 +1409,8 @@ def _sql_constant_prefix_param_query(body: str) -> bool:
         if "?" not in sql0:
             continue
         for call in re.finditer(
-                rf"\bcreateQuery\s*\(\s*{re.escape(var)}\s*"
+                rf"\bcreate(?:QueryNoFilter|NativeQuery|SQLQuery|CustomQuery|Query)"
+                rf"\s*\(\s*{re.escape(var)}\s*"
                 rf"(?:\+\s*\"([^\"]*)\")?\s*\)", body):
             frag = call.group(1) or ""
             if "${" in frag or "${" in sql0:
@@ -1400,6 +1424,293 @@ def _sql_constant_prefix_param_query(body: str) -> bool:
                 continue
             return True
     return False
+
+
+# ---------------- M491：查询构建器拼接 / 引号转义误当清洗 ----------------
+#
+# rebuild 的两类真实形态：
+#
+#   ① `String queryWhere = "(" + buildCustomPlanSql(planKey, projectId) + ")";`
+#      `Application.createQueryNoFilter(countSql)` —— 语句文本由外部 `plan` 拼出；
+#   ② helper 里 `"priority = " + CommonsUtils.escapeSql(planValue)` ——
+#      escapeSql 只把 `'` 变成 `''`，拼在**非引号包裹**的标识符/子句位置
+#      （`priority = ` 后面）时 `1 OR 1=1` 原样穿过，不是白名单清洗。
+#
+# 判据只认确定性事实，不猜语义：
+#   · sink 实参（含局部变量 / 同文件 helper 返回值）里出现 `+` /
+#     `String.format` / `StringBuilder.append`；
+#   · 拼接项里有外部输入（请求读取、入口 String 形参、由二者派生的变量）；
+#   · 语句没有走 `?`/`:name` + `.setParameter(...)` 绑定；
+#   · 引号转义被用在**引号外**，或有外部值未经清洗直接拼进子句位置 → True。
+# 引号内的 escapeSql（`"... like '%" + escapeSql(x) + "%'"`）是有效防护，
+# 不在此列 —— 否则 QueryRecords 这类 MCP 工具会被误判。
+SQLI_QUOTE_ESCAPE_RE = re.compile(
+    r"(?:\b\w+\s*\.\s*)?"
+    r"(?:escapeSql|escapeSQL|sqlEscape|escapeQuotes?|escapeQuote)\s*\(|"
+    r"\.\s*replace\s*\(\s*[\"']'[\"']\s*,\s*[\"']''[\"']\s*\)", re.I)
+# 外部输入读取：request.getParameter / getParameterNotNull / getHeader /
+# ServletUtils.getRequestJson / body 读取。MCP Tool 的入口 String 形参由
+# `_bare_params` 单独兜底（工具参数就是外部输入）。
+SQLI_EXT_READ_RE = re.compile(
+    r"\bget(?!Int|Long|Boolean|Double|Float|Short|Byte)\w*Parameter\w*\s*\(|"
+    r"\bgetHeader\s*\(|\bgetQueryString\s*\(|"
+    r"\bgetPathInfo\s*\(|\bgetRequestURI\s*\(|\bgetCookies?\s*\(|"
+    r"\bgetRequestJson\s*\(|\bgetInputStream\s*\(|\bgetReader\s*\(", re.I)
+
+
+def _sql_assign_rhs_all(text: str, var: str) -> list[str]:
+    """`var = ...;` 与 `var += ...;` 的全部右值（M491）。"""
+    return [m.group(1) for m in re.finditer(
+        rf"(?<![\w.]){re.escape(var)}\s*(?:\+?=)(?!=)\s*([^;]{{0,600}});", text)]
+
+
+def _sql_ext_direct_leaf(source: str, hay: str) -> set[str]:
+    """**直接**由外部读取/入口 String 形参得到的变量（不传递）。"""
+    leaf: set[str] = set()
+    sig = _entry_signature(source)
+    # `_param_decl_types` 的返回是 **形参名 → 声明类型**（注意顺序）。
+    # 只收 String/JSON 系：`ID` 是框架校验过的标识符类型（`ID.isId` /
+    # `ID.valueOf`），`"where taskId = '" + taskId + "'"` 注入不了
+    # （rebuild taskGet / ModelExtras 三条 11-28 复扫假阳）。
+    for name, typ in _param_decl_types(sig).items():
+        if re.search(r"\b(?:String|CharSequence|JSON\w*)\b", typ):
+            leaf.add(name)
+    for m in re.finditer(r"(?<![\w.])([A-Za-z_]\w*)\s*=(?!=)\s*"
+                         r"([^;]{0,600});", hay):
+        if SQLI_EXT_READ_RE.search(m.group(2)):
+            leaf.add(m.group(1))
+    # 已被 ID / 实体元数据白名单校验过的变量不是自由文本：
+    # `MetadataHelper.getEntity(entity)` 只接受已注册实体名，
+    # `ID.isId(x)` / `ID.valueOf(x)` 只接受合法 ID 字面量。
+    for var in list(leaf):
+        if re.search(rf"(?:ID\s*\.\s*(?:isId|valueOf)|"
+                     rf"MetadataHelper\s*\.\s*getEntity|"
+                     rf"EntityHelper\s*\.\s*getEntity)\s*\(\s*"
+                     rf"{re.escape(var)}\b", hay):
+            leaf.discard(var)
+    return leaf
+
+
+def _sql_ext_closure(hay: str, leaf: set[str]) -> set[str]:
+    """把直接外部变量沿赋值链传递（`planKey` → `planValue`）。"""
+    ext = set(leaf)
+    for _ in range(8):
+        added = False
+        for m in re.finditer(r"(?<![\w.])([A-Za-z_]\w*)\s*(?:\+?=)(?!=)\s*"
+                             r"([^;]{0,600});", hay):
+            var, rhs = m.group(1), m.group(2)
+            if var in ext:
+                continue
+            if set(re.findall(r"\b[A-Za-z_]\w*\b", rhs)) & ext:
+                ext.add(var)
+                added = True
+        if not added:
+            break
+    return ext
+
+
+def _sql_concat_inside_quote(before: str) -> bool:
+    """拼接点前紧邻的字符串字面量是否停在单引号内部（M491）。
+
+    只看**最后一个**字面量的内容里单引号个数的奇偶：
+      `"select … id = '"` → 内容以 `'` 结尾 → 奇 → 在引号内
+      `"'%"`             → 奇 → 在引号内（前缀开启了一个引号）
+      `"priority = "`    → 偶 → 不在引号内（标识符/子句位置）
+    """
+    last = None
+    for lm in _STR_LIT_RE.finditer(before or ""):
+        last = lm
+    if last is None:
+        return False
+    content = last.group(0)[1:-1]
+    return content.count("'") % 2 == 1
+
+
+def _sql_quote_escape_outside_quote(text: str, ext: set[str]) -> bool:
+    """引号转义函数作用在**引号外**拼接点，且操作数是外部值 → 清洗无效。
+
+    只认参与拼接/格式化语句的转义调用。`q = CommonsUtils.escapeSql(q);`
+    这种"先清洗再在引号内使用"的写法不是拼接点，不能在这里判 True ——
+    rebuild `ApisManagerController.requestLogs` 就是这种（11-28 复扫假阳）。
+    """
+    for m in SQLI_QUOTE_ESCAPE_RE.finditer(text):
+        open_i = text.find("(", m.end() - 1)
+        args = _balanced_cond(text, open_i + 1) if open_i >= 0 else None
+        if not args:
+            continue
+        if not (set(re.findall(r"\b[A-Za-z_]\w*\b", args)) & ext):
+            continue
+        lo = text.rfind(";", 0, m.start()) + 1
+        before = text[max(lo, m.start() - 140):m.start()]
+        # 只看**紧邻**转义调用的拼接点。chain 是多个右值片段的拼接（无分号），
+        # 用整条 stmt 判 "+" 会把上一条语句的拼接算到独立清洗语句头上
+        # （rebuild RelatedListController 的 `sortExpr = escapeSql(sortExpr)`）。
+        before = text[:m.start()][-140:]
+        if not ("+" in before or ".format(" in before
+                or ".append(" in before):
+            continue                    # 独立清洗语句，不是拼接点
+        if _sql_concat_inside_quote(text[:m.start()]):
+            continue                    # 引号内转义：有效防护，不是注入面
+        return True
+    return False
+
+
+def _sql_format_args_unsafe(stmt: str, direct: set[str],
+                            escaped: set[str]) -> bool:
+    """`String.format(fmt, 外部值)` 里外部值是否落在非引号/未清洗位置。"""
+    for fm in re.finditer(r"\.\s*format\s*\(", stmt):
+        open_i = stmt.find("(", fm.end() - 1)
+        inner = _balanced_cond(stmt, open_i + 1) if open_i >= 0 else None
+        if not inner:
+            continue
+        args = _split_args(inner)
+        if len(args) < 2:
+            continue
+        fmt = "".join(re.findall(r"\"((?:\\.|[^\"\\])*)\"", args[0]))
+        quote_inside: list[bool] = []
+        q = 0
+        for i, ch in enumerate(fmt):
+            if ch == "'":
+                q += 1
+            if fmt.startswith("%s", i):
+                quote_inside.append(q % 2 == 1)
+        for arg in args[1:]:
+            a = arg.strip()
+            if a not in direct:
+                continue
+            if a in escaped and quote_inside and all(quote_inside):
+                continue                # 已转义且每个 %s 都在引号内
+            return True
+    return False
+
+
+def _sql_raw_ext_concat(text: str, direct: set[str]) -> bool:
+    """外部值未经任何清洗、直接拼进子句位置（M491）。
+
+    · 引号内：直接拼入的裸外部值仍可闭合引号 → 不安全；只有**先经
+      `x = escapeSql(x)` 清洗过**的变量在引号内才算安全。
+    · 引号外：即使清洗过也只是引号转义，挡不住 `1 OR 1=1` → 不安全。
+    """
+    escaped = set(re.findall(
+        r"(?<![\w.])([A-Za-z_]\w*)\s*=\s*[^;]{0,160}?"
+        r"(?:escapeSql|escapeSQL|sqlEscape|escapeQuotes?)\s*\(", text, re.I))
+    escaped |= set(re.findall(
+        r"(?<![\w.])([A-Za-z_]\w*)\s*=\s*[^;]{0,160}?"
+        r"\.\s*replace\s*\(\s*[\"']'[\"']\s*,\s*[\"']''[\"']\s*\)",
+        text, re.I))
+    for stmt in text.split(";"):
+        if _sql_format_args_unsafe(stmt, direct, escaped):
+            return True
+        if "+" not in stmt:
+            continue
+        parts = stmt.split("+")
+        for i, part in enumerate(parts):
+            op = part.strip().strip("()").strip()
+            if op in direct:
+                ident = op
+            else:
+                # `sortExpr.replace(":", " ")`：拼接项以外部变量开头、后面
+                # 跟一串转换方法。只看裸标识符会漏掉 ORDER BY 这类
+                # "变量 → escapeSql → replace → 拼进子句" 的真实形态。
+                lead = re.match(r"([A-Za-z_]\w*)\s*\.", op)
+                ident = lead.group(1) if lead and lead.group(1) in direct else None
+            if not ident:
+                continue
+            if _sql_concat_inside_quote("+".join(parts[:i])):
+                if ident in escaped:
+                    continue            # 已做引号转义，且值在引号内
+                return True             # 裸外部值在引号内：可闭合引号
+            return True                 # 引号外：引号转义无效
+    return False
+
+
+def _sql_query_chain_text(arg: str, hay: str,
+                          ext: set[str], direct: set[str]) -> str:
+    """sink 实参 + 其变量赋值链 + 以外部实参调用的同文件 helper 方法体。"""
+    assigned = set(re.findall(
+        r"(?<![\w.])([A-Za-z_]\w*)\s*(?:\+?=)(?!=)", hay))
+    texts: list[str] = [arg]
+    seen: set[str] = set()
+    queue = [v for v in _expr_identifiers(arg) if v in assigned]
+    while queue:
+        v = queue.pop(0)
+        if v in seen:
+            continue
+        seen.add(v)
+        for rhs in _sql_assign_rhs_all(hay, v):
+            texts.append(rhs)
+            queue.extend(x for x in _expr_identifiers(rhs)
+                         if x in assigned and x not in seen)
+        # StringBuilder.append 形态：动态段由 append 累加
+        for am in re.finditer(
+                rf"(?<![\w.]){re.escape(v)}\s*\.\s*append\s*\(", hay):
+            chunk = _balanced_cond(hay, am.end())
+            if chunk:
+                texts.append(chunk)
+    added: set[str] = set()
+    for _ in range(3):
+        joined = "\n".join(texts)
+        progressed = False
+        for name, cargs in _calls_with_args(joined):
+            if name in added:
+                continue
+            cids = set(re.findall(r"\b[A-Za-z_]\w*\b", cargs))
+            if not (cids & (ext | direct)):
+                continue
+            bodies = _named_method_bodies(hay, {name})
+            if not bodies:
+                continue
+            added.add(name)
+            progressed = True
+            for _n, hb in bodies:
+                texts.append(hb)
+                for hv in _expr_identifiers(hb):
+                    for rhs in _sql_assign_rhs_all(hay, hv):
+                        texts.append(rhs)
+        if not progressed:
+            break
+        if len(texts) > 400:            # 预算：异常大的切片不无限展开
+            break
+    return "\n".join(texts)[:200_000]
+
+
+def _sql_query_builder_concat_verdict(source: str) -> bool:
+    """M491：查询构建器 sink + 拼接/格式化外部输入 → 注入。"""
+    body = entry_body(source)
+    sib = _sibling_methods(source)
+    if not (SQLI_QUERY_BUILDER_RE.search(body)
+            or re.search(r"create(?:QueryNoFilter|NativeQuery|SQLQuery|"
+                         r"CustomQuery|Query)\s*\(", sib)):
+        return False
+    # 只展开入口直接调用得到的同文件 helper（可达性），不把整个证据段当入口。
+    hops = _reachable_hop_text(body, sib)
+    hay = body + "\n" + hops
+    direct = _sql_ext_direct_leaf(source, hay)
+    if not direct:
+        return False
+    ext = _sql_ext_closure(hay, direct)
+    for m in SQLI_QUERY_BUILDER_RE.finditer(hay):
+        open_i = hay.find("(", m.start())
+        raw_arg = _balanced_cond(hay, open_i + 1) if open_i >= 0 else None
+        if not raw_arg or not raw_arg.strip():
+            continue
+        # 配平后的右括号位置必须先算：strip() 会改变长度。
+        close_i = open_i + 1 + len(raw_arg)
+        arg = raw_arg.strip()
+        tail = hay[close_i: close_i + 400]
+        chain = _sql_query_chain_text(arg, hay, ext, direct)
+        # 参数化绑定：SQL 文本里有 `?`/`:name`，且链上紧跟 setParameter。
+        # 必须先看 chain 再看 tail —— 正则捕获会吞掉后面的 `.setParameter`，
+        # 用 m.end() 取 tail 会漏判（rebuild requestLogs 实测）。
+        if (re.search(r"\?", chain) or re.search(r":\s*\w", chain)) \
+                and re.search(r"\.\s*setParameter\s*\(", tail + chain):
+            continue
+        if _sql_quote_escape_outside_quote(chain, ext):
+            return True
+        if _sql_raw_ext_concat(chain, direct):
+            return True
+    return False
+
 
 
 def sqli_verdict(source: str) -> bool | None:
@@ -1424,6 +1735,12 @@ def sqli_verdict(source: str) -> bool | None:
     # （rebuild ClassificationController.loadDataItems 的参数化查询）。
     if _sql_constant_prefix_param_query(body):
         return False
+    # M491：ORM/DSL 查询构建器把外部值拼进**语句文本**（createQueryNoFilter /
+    # createNativeQuery / createSQLQuery / createCustomQuery / createQuery）。
+    # 放在白名单之前：rebuild taskList 里 `search.matches(...)` 只约束 search，
+    # 不能给 planKey/`priority = ` 子句里的拼接背书。
+    if _sql_query_builder_concat_verdict(source):
+        return True
     # C) 白名单过滤优先：入参被全串白名单约束过，后续拼接不构成注入。
     #    这里曾经要求"必须同时出现 sqlFilter/checkSql/isValidOrder 这几个名字之一"，
     #    等于把判据绑死在某几个函数名上。Hello-Java-Sec 的 JDBC.safe5 用的是
@@ -3728,8 +4045,9 @@ def has_external_input(source: str) -> bool:
 # 列宽了会稀释引用价值，模型反而两头都看。
 _DIAG_SINK_RES: dict[str, re.Pattern[str]] = {
     "sqli": re.compile(
-        r"prepareStatement\s*\(|createStatement\s*\(|createQuery\s*\(|"
-        r"createNativeQuery\s*\(|executeQuery\s*\(|executeUpdate\s*\(|"
+        r"prepareStatement\s*\(|createStatement\s*\(|"
+        r"create(?:QueryNoFilter|NativeQuery|SQLQuery|CustomQuery|Query)\s*\(|"
+        r"executeQuery\s*\(|executeUpdate\s*\(|"
         r"\bexecute\s*\("),
     "cmdi": re.compile(
         r"Runtime\s*\.\s*getRuntime\s*\(\s*\)\s*\.\s*exec\s*\(|"
@@ -4782,12 +5100,322 @@ def _redir_config_url_assembled(entry_targets: list[str],
                for prop in set_props)
 
 
+# ---- M491：Location 头泄漏敏感凭据 / CSRF token ----
+#
+# redirect 类目原来的唯一支点是"host 是否可控"。真实事故里还有另一类：
+# 跳转目标由服务端域名 + 外部路径拼成，host 换不掉，但 URL 里带着
+# `_csrfToken` / `access_token`，随 302 的 Location 头外发（可被 Referer /
+# 日志 / 边缘节点/第三方预览网关拿到）。它与开放重定向并列，但判据是
+# **凭据参与 URL 构造**，不是 host 可控。
+_REDIR_SENSITIVE_PARAM_RE = re.compile(
+    r"(?i)(?:_csrf\w*|csrf_?token|xsrf_?token|access_token|refresh_token|"
+    r"id_token|session_?id|jsessionid|bearer|jwt|api_?key|client_?secret|"
+    r"access_?key)")
+_REDIR_EXT_READ_RE = re.compile(
+    r"\bget\w*Parameter\w*\s*\(|\bgetHeader\s*\(|\bgetQueryString\s*\(|"
+    r"\bgetPathInfo\s*\(|\bgetRequestURI\s*\(|\bgetRequestJson\s*\(", re.I)
+_REDIR_TARGET_RE = re.compile(
+    r"\.\s*sendRedirect\s*\(\s*([^;]{0,300}?)\s*\)\s*;|"
+    r"\.\s*(?:setHeader|addHeader)\s*\(\s*\"[Ll]ocation\"\s*,\s*"
+    r"([^;]{0,300}?)\s*\)\s*;|"
+    r"new\s+(?:[\w.]*\.)?RedirectView\s*\(\s*([^;]{0,300}?)\s*\)\s*;|"
+    r"return\s+\"redirect:\s*\"\s*\+\s*([^;]{0,300}?)\s*;", re.S)
+
+
+def _named_method_blocks(sib: str, names: set[str]) -> list[str]:
+    """证据段里命中名字的方法**整块**（含签名），M491 可达性 BFS 用。
+
+    不能用 `_named_method_bodies`：它只返回 `{` 之后的体，下一轮 BFS 再按
+    `name(...) {` 找实现时会找不到签名 —— 嵌套 Hop（`ooPreview` →
+    `ooPreviewOrEditor` → `getFileFullUrl`）会在这里断链。
+    """
+    out: list[str] = []
+    for name in sorted(names):
+        for m in re.finditer(
+                r"\b" + re.escape(name) + r"\s*\([^)]*\)\s*"
+                r"(?:throws[^{]*)?\{", sib):
+            depth, end = 1, len(sib)
+            for i in range(m.end(), len(sib)):
+                if sib[i] == "{":
+                    depth += 1
+                elif sib[i] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end = i
+                        break
+            start = sib.rfind("\n", 0, m.start()) + 1
+            out.append(sib[start:end + 1])
+    return out
+
+
+def _unconditional_call_names(method_text: str) -> set[str]:
+    """方法体**顶层**（不在 if/for/while 块内）的调用名（M491 redir 用）。
+
+    `FilePreviewer.ooEditor` 只在 `if (OnlyOffice.isUseOoPreview())` 成立时
+    才调 `ooPreviewOrEditor`，而后者里的 `sendRedirect` 在
+    `if (!isUseOoPreview())` 分支 —— 两条路径互斥，不能算可达。
+    顶层调用是无条件执行的，用它做 redir 的可达性比"名字出现即可达"精确。
+    """
+    open_i = method_text.find("{")
+    if open_i < 0:
+        return set()
+    names: set[str] = set()
+    depth, i = 0, open_i
+    in_str: str | None = None
+    while i < len(method_text):
+        ch = method_text[i]
+        if in_str:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+        elif ch in "\"'":
+            in_str = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        elif ch == "(" and depth == 1:
+            m = re.search(r"([A-Za-z_]\w*)\s*$",
+                          method_text[max(0, i - 80):i])
+            if m:
+                names.add(m.group(1))
+        i += 1
+    return names
+
+
+def _reachable_hop_text(body: str, sib: str, rounds: int = 4,
+                        strict: bool = False) -> str:
+    """入口体直接/间接调用到的同文件 helper 方法体（M491）。
+
+    只取**可达**方法：整个 `// ----` 证据段里还混着兄弟路由方法与跨文件
+    证据，直接扫全段会把"别的路由拼了 token"算到当前入口头上。
+    strict=True 时只沿**顶层无条件调用**展开（redir 的路径互斥场景）。
+    """
+    if not sib:
+        return ""
+    hops: list[str] = []
+    if strict:
+        names = _unconditional_call_names(body)
+    else:
+        names = set(re.findall(r"(?<![.\w])([A-Za-z_]\w*)\s*\(", body))
+    seen: set[str] = set()
+    for _ in range(rounds):
+        batch = names - seen
+        if not batch:
+            break
+        seen |= batch
+        for hb in _named_method_blocks(sib, batch):
+            hops.append(hb)
+            if strict:
+                names |= _unconditional_call_names(hb)
+            else:
+                names |= set(re.findall(r"(?<![.\w])([A-Za-z_]\w*)\s*\(", hb))
+    return "\n".join(hops)
+
+
+def _redir_ext_vars(body: str, hay: str) -> set[str]:
+    """入口/可达 Hop 里的外部输入变量（请求读取 + 入口 String 形参）。"""
+    ext: set[str] = set()
+    for name, typ in _param_decl_types(_entry_signature_from(body)).items():
+        if re.search(r"\b(?:String|CharSequence)\b", typ):
+            ext.add(name)
+    for m in re.finditer(r"(?<![\w.])([A-Za-z_]\w*)\s*=(?!=)\s*"
+                         r"([^;]{0,600});", hay):
+        if _REDIR_EXT_READ_RE.search(m.group(2)):
+            ext.add(m.group(1))
+    for _ in range(8):
+        added = False
+        for m in re.finditer(r"(?<![\w.])([A-Za-z_]\w*)\s*(?:\+?=)(?!=)\s*"
+                             r"([^;]{0,600});", hay):
+            var, rhs = m.group(1), m.group(2)
+            if var in ext:
+                continue
+            if set(re.findall(r"\b[A-Za-z_]\w*\b", rhs)) & ext:
+                ext.add(var)
+                added = True
+        if not added:
+            break
+    return ext
+
+
+def _entry_signature_from(body: str) -> str:
+    """从入口体（含注解）里取方法签名括号。"""
+    noann = re.sub(r"@\w+(?:\s*\([^()]*\))?", "", body)
+    m = re.search(r"\(\s*(.*?)\s*\)\s*(?:throws\s+[^{]+)?\{", noann, re.S)
+    return m.group(1) if m else ""
+
+
+def _calls_with_args(text: str) -> list[tuple[str, str]]:
+    """文本里每个调用的 (方法名, 配平后的实参)。支持嵌套调用与类名限定。
+
+    不能用 `name\\(([^;]*?)\\)`：嵌套调用 `urlEncode(getFileFullUrl(src))`
+    会在第一个 `)` 处收尾，里层调用被吞掉，可达性 BFS 直接漏跳。
+    """
+    out: list[tuple[str, str]] = []
+    for m in re.finditer(
+            r"(?<![.\w])(?:[A-Za-z_]\w*\s*\.\s*)?([A-Za-z_]\w*)\s*\(", text):
+        open_i = text.find("(", m.end() - 1)
+        args = _balanced_cond(text, open_i + 1) if open_i >= 0 else None
+        out.append((m.group(1), args or ""))
+    return out
+
+
+def _concat_chain_text(expr: str, hay: str, ext: set[str],
+                       rounds: int = 3) -> str:
+    """跳转目标表达式 + 其变量赋值链 + 以外部实参调用的 helper 方法体。"""
+    assigned = set(re.findall(
+        r"(?<![\w.])([A-Za-z_]\w*)\s*(?:\+?=)(?!=)", hay))
+    texts: list[str] = [expr]
+    seen: set[str] = set()
+    queue = [v for v in _expr_identifiers(expr) if v in assigned]
+    while queue:
+        v = queue.pop(0)
+        if v in seen:
+            continue
+        seen.add(v)
+        for rhs in _sql_assign_rhs_all(hay, v):
+            texts.append(rhs)
+            queue.extend(x for x in _expr_identifiers(rhs)
+                         if x in assigned and x not in seen)
+    added: set[str] = set()
+    for _ in range(rounds):
+        joined = "\n".join(texts)
+        progressed = False
+        for name, cargs in _calls_with_args(joined):
+            if name in added:
+                continue
+            cids = set(re.findall(r"\b[A-Za-z_]\w*\b", cargs))
+            if not (cids & ext):
+                continue
+            bodies = _named_method_bodies(hay, {name})
+            if not bodies:
+                continue
+            added.add(name)
+            progressed = True
+            for _n, hb in bodies:
+                texts.append(hb)
+                for hv in _expr_identifiers(hb):
+                    for rhs in _sql_assign_rhs_all(hay, hv):
+                        texts.append(rhs)
+        if not progressed:
+            break
+        if len(texts) > 300:
+            break
+    return "\n".join(texts)[:150_000]
+
+
+def _redir_sensitive_param_in_url(text: str) -> bool:
+    """敏感参数是否被拼进 **URL/查询串**（`?`/`&`/`=`/`http(s)://`）。
+
+    按**窗口**判而不是按行：`String.format(` 与 URL 字面量常分两行写
+    （smoke 夹具就是这种），逐行会漏掉 `.format(` 证据。
+    裸 `map.put("csrfToken", "sk:" + shareKey)` 这类模板变量赋值不算 ——
+    rebuild `FileShareController` 就有这一行，按裸关键词会把 M488 已压 B 的
+    分享跳转重新判成 A。
+    """
+    for m in _REDIR_SENSITIVE_PARAM_RE.finditer(text or ""):
+        window = text[max(0, m.start() - 200): m.end() + 200]
+        if not ("+" in window or ".format(" in window
+                or ".append(" in window):
+            continue
+        if re.search(r'"[^"]*(?:\?|&|=|https?://)[^"]*"', window):
+            return True
+    return False
+
+
+def _if_conditions(text: str) -> dict[str, set[bool]]:
+    """`if (...)` 条件表达式 → 极性集合（M491 redir 路径互斥检测）。
+
+    `if (OnlyOffice.isUseOoPreview())` → {expr: {True}}；
+    `if (!OnlyOffice.isUseOoPreview())` → {expr: {False}}。
+    """
+    out: dict[str, set[bool]] = {}
+    for m in re.finditer(r"\bif\s*\(\s*(!?)\s*([A-Za-z_][\w.]*"
+                         r"(?:\s*\(\s*\))?)\s*\)", text or ""):
+        expr = re.sub(r"\s+", "", m.group(2))
+        out.setdefault(expr, set()).add(not m.group(1))
+    return out
+
+
+def _redir_guard_contradiction(body: str, hops: str) -> bool:
+    """入口对 helper 的调用守卫与 helper 内跳转守卫是否互斥。
+
+    `FilePreviewer.ooEditor`：入口 `if (OnlyOffice.isUseOoPreview())` 才调
+    helper，而 helper 里的 `sendRedirect` 在 `if (!OnlyOffice.isUseOoPreview())`
+    下 —— 两条路径不可能同时成立，不是可达的 Location 泄漏。
+    """
+    a = _if_conditions(body)
+    b = _if_conditions(hops)
+    for expr in set(a) & set(b):
+        if (True in a[expr] and False in b[expr]) or \
+                (False in a[expr] and True in b[expr]):
+            return True
+    return False
+
+
+def _redir_sensitive_token_leak(body: str, source: str) -> bool:
+    """重定向目标 URL 由外部参数构造，且显式拼入敏感凭据/CSRF 参数。
+
+    三条同时成立才判 True（缺一不可）：
+      1. 入口或其可达 Hop helper 里有下发 Location 的 sink；
+      2. 跳转目标（含变量赋值链/可达 helper）里有 `+` / `String.format` /
+         `StringBuilder.append` 参与构造；
+      3. 这条构造链里出现敏感参数名，且出现外部输入变量/请求读取。
+    """
+    sib = _sibling_methods(source)
+    hops = _reachable_hop_text(body, sib)
+    if _redir_guard_contradiction(body, hops):
+        return False
+    hay = body + "\n" + hops
+    if not (REDIR_LOCATION_SINK_RE.search(body)
+            or REDIR_LOCATION_SINK_RE.search(hops)):
+        return False
+    ext = _redir_ext_vars(body, hay)
+    if not ext:
+        return False
+    for tm in _REDIR_TARGET_RE.finditer(hay):
+        expr = next((g for g in tm.groups() if g), "")
+        if not expr.strip():
+            continue
+        chain = _concat_chain_text(expr.strip(), hay, ext)
+        if not _redir_sensitive_param_in_url(chain):
+            continue
+        if not re.search(r"\"\s*\+|\.\s*format\s*\(|\.\s*append\s*\(|"
+                         r"\+\s*\"", chain):
+            continue
+        if not (set(re.findall(r"\b[A-Za-z_]\w*\b", chain)) & ext
+                or _REDIR_EXT_READ_RE.search(chain)):
+            continue
+        return True
+    return False
+
+
 def redir_verdict(source: str) -> bool | None:
     if _looks_python(source):
         return _py_redir_verdict(source)
     body = entry_body(source)
     if not body:
         return None
+
+    # M491：Location 头泄漏敏感凭据/CSRF token（CVE-2026-129873）。
+    #
+    # rebuild `FilePreviewer.ooPreview` 形态：
+    #     previewUrl += CodecUtils.urlEncode(getFileFullUrl(src, user));
+    #     response.sendRedirect(previewUrl);
+    # 同文件 helper `getFileFullUrl` 里：
+    #     String.format("/filex/download/%s?temp=%s&data=%s&_csrfToken=%s", …)
+    # sink 与拼接都在 Hop helper 里，入口体只有一行委托 —— 旧判据只看
+    # entry_body，连 sendRedirect 都看不到（返回 False）。
+    #
+    # 这是**独立于 host 可控性**的高信噪比分支：即使前缀/域名由服务端
+    # 拼装（OnlyOffice 网关 / OAuth 回调 base），只要重定向 URL 由外部参数
+    # 参与构造、且显式拼进了 `_csrfToken` / `access_token` 这类凭据参数，
+    # 就是凭据随 Location 外发，判 True。
+    # 放在「无 sink 早退」之前：sink 在可达 Hop helper 里时也要能命中。
+    if _redir_sensitive_token_leak(body, source):
+        return True
 
     # M383：形参类型底线 —— 全部形参都是 Boolean/数值/响应对象，且方法体
     # 不读 request.getParameter/getHeader/getQueryString 时，外部域名根本

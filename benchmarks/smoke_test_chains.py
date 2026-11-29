@@ -1,4 +1,4 @@
-﻿"""跨路由串接（taint_chain）与 xss/redir 规则的自检。
+"""跨路由串接（taint_chain）与 xss/redir 规则的自检。
 
 不调模型，秒级跑完。覆盖三类容易回归的点：
 
@@ -15712,6 +15712,266 @@ check("M488：自由参数 sendRedirect 不降噪（防放宽）",
                            "unit": "FileController.go",
                            "file": "FileController.java"},
                           _M488_REDIR_BAD)["blocked"], False)
+
+print("\n[359] M491–M493：SQL 查询构建器 / 重定向敏感 Token / MCP Tool 入口 / 高敏写雷达")
+
+from core.agents import rule_detectors as _rd359                # noqa: E402
+from core.context import live_hunt_report as _lhr359            # noqa: E402
+from core.slicer.java_servlet import JavaSlicer as _JS359       # noqa: E402
+from core.slicer.web_treesitter import (                        # noqa: E402
+    WebTreeSitterSlicer as _WTS359,
+)
+
+# --- M491.1：ORM/DSL 查询构建器 sink + 引号转义不构成白名单 ---
+_M491_REPO = Path(_ws_mkdtemp("smoke_m491_sqli_"))
+(_M491_REPO / "TaskController.java").write_text(
+    "package x;\n"
+    "@RestController\n"
+    "@RequestMapping(\"/project\")\n"
+    "public class TaskController {\n"
+    "  @RequestMapping(\"tasks/list\")\n"
+    "  public Object taskList(HttpServletRequest request) {\n"
+    "    String planKey = getParameterNotNull(request, \"plan\");\n"
+    "    String queryWhere = \"(\" + buildCustomPlanSql(planKey) + \")\";\n"
+    "    String countSql = \"select count(taskId) from ProjectTask where \"\n"
+    "        + queryWhere;\n"
+    "    Object[] c = Application.createQueryNoFilter(countSql).unique();\n"
+    "    return null;\n"
+    "  }\n"
+    "  private String buildCustomPlanSql(String planKey) {\n"
+    "    String planValue = planKey.split(\"-\")[1];\n"
+    "    return \"priority = \" + CommonsUtils.escapeSql(planValue);\n"
+    "  }\n"
+    "}\n", encoding="utf-8")
+_M491_UNITS = {u.unit_name: u for u in _JS359(_M491_REPO).extract_entry_units()}
+check("M491：createQueryNoFilter 拼接 plan + 仅 escapeSql → True",
+      _rd359.verdict("sqli", _M491_UNITS["TaskController.taskList"].source_code,
+                     filename="TaskController.java"), True)
+_M491_SAFE = '''@RestController
+public class ClassificationController {
+  @RequestMapping("classification/load-data-items")
+  public Object loadDataItems(@IdParam(name = "data_id") ID dataId) {
+    String baseSql = "select itemId from ClassificationData where dataId = ? and ";
+    return Application.createQuery(baseSql + "parent = ? order by code,name")
+        .setParameter(1, dataId).setParameter(2, dataId).array();
+  }
+}
+'''
+check("M491：M488 参数化 createQuery + setParameter 仍 False",
+      _rd359.verdict("sqli", _M491_SAFE,
+                     filename="ClassificationController.java"), False)
+_M491_NATIVE = '''@RestController
+public class NativeQueryController {
+  @GetMapping("/nq")
+  public Object nq(String name) {
+    return em.createNativeQuery("select * from t where name = '"
+        + name + "'").getResultList();
+  }
+}
+'''
+check("M491：createNativeQuery 拼接形参 → True",
+      _rd359.verdict("sqli", _M491_NATIVE,
+                     filename="NativeQueryController.java"), True)
+_M491_NOFILTER_SAFE = '''@RestController
+public class ProjectTaskController {
+  @RequestMapping("tasks/details")
+  public Object details(HttpServletRequest request) {
+    String id = getParameter(request, "id");
+    String baseSql = "select taskId from ProjectTask where taskId = ? and ";
+    return Application.createQueryNoFilter(baseSql + "status = ? order by seq")
+        .setParameter(1, id).setParameter(2, id).array();
+  }
+}
+'''
+check("M491：createQueryNoFilter 参数化 + setParameter 仍 False",
+      _rd359.verdict("sqli", _M491_NOFILTER_SAFE,
+                     filename="ProjectTaskController.java"), False)
+_M491_SQLQUERY = '''@RestController
+public class LegacyQueryController {
+  @GetMapping("/lq")
+  public Object lq(String name) {
+    return session.createSQLQuery("select * from t where name = '"
+        + name + "'").list();
+  }
+}
+'''
+check("M491：createSQLQuery 拼接形参 → True",
+      _rd359.verdict("sqli", _M491_SQLQUERY,
+                     filename="LegacyQueryController.java"), True)
+_M491_QUOTED_ESCAPE = '''@RestController
+public class QueryClassification {
+  @GetMapping("/qc")
+  public Object qc(String keyword) {
+    String where = "1=1";
+    if (StringUtils.isNotBlank(keyword)) {
+      where += " and fullName like '%" + CommonsUtils.escapeSql(keyword) + "%'";
+    }
+    return Application.createQueryNoFilter("select * from T where " + where).array();
+  }
+}
+'''
+check("M491：引号内 escapeSql 不判 True（防放宽）",
+      _rd359.verdict("sqli", _M491_QUOTED_ESCAPE,
+                     filename="QueryClassification.java") is not True, True)
+
+# --- M491.2：Location 泄漏敏感凭据 / CSRF token ---
+_M491_REDIR_REPO = Path(_ws_mkdtemp("smoke_m491_redir_"))
+(_M491_REDIR_REPO / "FilePreviewer.java").write_text(
+    "package x;\n"
+    "@RestController\n"
+    "public class FilePreviewer {\n"
+    "  @GetMapping(\"/commons/file-preview\")\n"
+    "  public ModelAndView ooPreview(HttpServletRequest request,\n"
+    "                                HttpServletResponse response) throws IOException {\n"
+    "    return ooPreviewOrEditor(request, response, false);\n"
+    "  }\n"
+    "  private ModelAndView ooPreviewOrEditor(HttpServletRequest request,\n"
+    "          HttpServletResponse response, boolean editor) throws IOException {\n"
+    "    String src = getParameterNotNull(request, \"src\");\n"
+    "    String previewUrl = OnlyOffice.getBestPreviewUrl();\n"
+    "    previewUrl += CodecUtils.urlEncode(getFileFullUrl(src, request));\n"
+    "    response.sendRedirect(previewUrl);\n"
+    "    return null;\n"
+    "  }\n"
+    "  protected String getFileFullUrl(final String src, HttpServletRequest request) {\n"
+    "    String fileUrl = String.format(\n"
+    "        \"/filex/download/%s?temp=%s&_csrfToken=%s\", src, true,\n"
+    "        AuthTokenManager.generateCsrfToken(300));\n"
+    "    return fileUrl;\n"
+    "  }\n"
+    "}\n", encoding="utf-8")
+_M491_REDIR_UNITS = {u.unit_name: u for u in
+                     _JS359(_M491_REDIR_REPO).extract_entry_units()}
+check("M491：sendRedirect 拼接 _csrfToken + 外部 src → True",
+      _rd359.verdict("redir", _M491_REDIR_UNITS["FilePreviewer.ooPreview"].source_code,
+                     filename="FilePreviewer.java"), True)
+_M491_SIGNED_REPO = Path(_ws_mkdtemp("smoke_m491_signed_"))
+(_M491_SIGNED_REPO / "FileController.java").write_text(
+    "package x;\n"
+    "@RestController\n"
+    "public class FileController {\n"
+    "  @GetMapping(\"/download\")\n"
+    "  public void download(String filepath, HttpServletResponse resp) throws IOException {\n"
+    "    String privateUrl = QiniuCloud.instance().makeUrl(filepath, 900);\n"
+    "    resp.sendRedirect(privateUrl);\n"
+    "  }\n"
+    "}\n", encoding="utf-8")
+check("M491：签名下载 QiniuCloud.makeUrl 仍归 B SERVER_BUILT_REDIRECT",
+      wild_noise.classify({"category": "redir",
+                           "unit": "FileController.download",
+                           "file": "FileController.java"},
+                          _M491_SIGNED_REPO)["code"],
+      "SERVER_BUILT_REDIRECT")
+
+# --- M492：Java `implements Tool` / Python `@mcp.tool` 入口发现 ---
+_M492_REPO = Path(_ws_mkdtemp("smoke_m492_java_"))
+(_M492_REPO / "QueryRecords.java").write_text(
+    "package x;\n"
+    "public class QueryRecords implements Tool {\n"
+    "  @Override\n"
+    "  public Object execute(String arguments) throws Exception {\n"
+    "    JSONObject args = JSON.parseObject(arguments);\n"
+    "    return Application.createQuery(\"select * from T where id = \"\n"
+    "        + args.getString(\"id\")).array();\n"
+    "  }\n"
+    "}\n", encoding="utf-8")
+(_M492_REPO / "StringTool.java").write_text(
+    "package x;\n"
+    "public class StringTool {\n"
+    "  public String format(String s) { return s; }\n"
+    "}\n", encoding="utf-8")
+(_M492_REPO / "DateUtils.java").write_text(
+    "package x;\n"
+    "public class DateUtils {\n"
+    "  public static String format(String s) { return s; }\n"
+    "}\n", encoding="utf-8")
+_M492_JAVA = {u.unit_name: u for u in _JS359(_M492_REPO).extract_entry_units()}
+check("M492：Java implements Tool + execute() 成为 mcp_tool 单元",
+      _M492_JAVA.get("QueryRecords.execute") is not None
+      and _M492_JAVA["QueryRecords.execute"].entry_kind, "mcp_tool")
+check("M492：普通 StringTool / DateUtils 不被误收",
+      sorted(n for n in _M492_JAVA if n.startswith(("StringTool", "DateUtils"))),
+      [])
+_M492_PY_REPO = Path(_ws_mkdtemp("smoke_m492_py_"))
+(_M492_PY_REPO / "srv.py").write_text(
+    "from fastmcp import FastMCP\n"
+    "mcp = FastMCP(\"demo\")\n"
+    "server = mcp\n"
+    "\n"
+    "@mcp.tool()\n"
+    "def query_records(entity: str) -> dict:\n"
+    "    return {'entity': entity}\n"
+    "\n"
+    "@server.call_tool\n"
+    "def delete_record(rid: str):\n"
+    "    return rid\n"
+    "\n"
+    "@mcp.resource(\"res://x\")\n"
+    "def not_a_tool():\n"
+    "    return 1\n", encoding="utf-8")
+_M492_PY = {u.unit_name: u for u in
+            _WTS359(_M492_PY_REPO).extract_entry_units()}
+check("M492：Python @mcp.tool() 成为 mcp_tool 单元",
+      _M492_PY.get("query_records") is not None
+      and _M492_PY["query_records"].entry_kind, "mcp_tool")
+check("M492：Python @server.call_tool 同样发现 / @mcp.resource 不收",
+      sorted(n for n, u in _M492_PY.items() if u.entry_kind == "mcp_tool"),
+      ["delete_record", "query_records"])
+
+# --- M493：B 板高敏写接口雷达（只读、≤5/仓、不改计数） ---
+def _m493_rec(repo: str, unit: str, code: str = "UNVERIFIED_WILD_AUTHZ",
+              age: float = 1.0, status: str = "UNKNOWN") -> dict:
+    return {"repo": repo, "category": "authz", "unit": unit,
+            "file": f"{unit.split('.')[0]}.java", "line": 10,
+            "status": status, "noise_code": code,
+            "head_age_days": age, "max_head_age_days": 180,
+            "stale": False, "routes": [unit],
+            "head_commit_date": "2026-11-29",
+            "head_sha": "a" * 40,
+            "permalink": (f"https://github.com/acme/{repo}/blob/"
+                          + "a" * 40 + f"/{unit.split('.')[0]}.java#L10")}
+_M493_RECS = [
+    _m493_rec("CordysCRM", "C.delete", age=1.0),
+    _m493_rec("CordysCRM", "C.roleGrant", age=3.0),
+    _m493_rec("CordysCRM", "C.upload", age=2.0),
+    _m493_rec("CordysCRM", "C.save", age=4.0),
+    _m493_rec("CordysCRM", "C.config", age=5.0),
+    _m493_rec("CordysCRM", "C.passwordReset", age=6.0),
+    _m493_rec("CordysCRM", "C.export", age=7.0),
+    _m493_rec("CordysCRM", "C.hasDeletePermission", age=1.0),
+    _m493_rec("CordysCRM", "C.batchDeleteGuard",
+              code="AUTHZ_CLASS_OR_BASE_GUARD"),
+    _m493_rec("CordysCRM", "C.assignRoleGuard",
+              code="AUTHZ_CLASS_OR_BASE_GUARD"),
+    _m493_rec("CordysCRM", "C.uploadSomething",
+              code="SERVER_BUILT_REDIRECT"),
+    _m493_rec("access", "A.delete", age=2.0),
+    _m493_rec("access", "A.upload", age=8.0),
+    _m493_rec("freshrepo", "F.index", code="", age=1.0,
+              status="ZERO_RECORD_FRESH"),
+]
+_M493_RADAR = _lhr359._radar_rows(_M493_RECS)
+check("M493：雷达每个 REPO 最多 5 条",
+      max(len(v) for v in _M493_RADAR.values()), 5)
+check("M493：雷达只收 UNVERIFIED_WILD_AUTHZ（排除 AUTHZ_CLASS_OR_BASE_GUARD）",
+      sorted(r["unit"] for rows in _M493_RADAR.values() for r in rows),
+      ["A.delete", "A.upload", "C.delete", "C.export", "C.passwordReset",
+       "C.roleGrant", "C.upload"])
+_M493_REPORT = _lhr359.render_report(_M493_RECS)
+_M493_SECTION = _M493_REPORT.split(
+    "### 高敏写接口雷达", 1)[1].split("\n## ", 1)[0]
+check("M493：雷达段落不出现 AUTHZ_CLASS_OR_BASE_GUARD 单元",
+      "Guard" in _M493_SECTION, False)
+check("M493：雷达段落不出现其它降噪码单元",
+      "uploadSomething" in _M493_SECTION, False)
+check("M493：报告头 A/B 与 records 计数一致（雷达不改变分板）",
+      [ln for ln in _M493_REPORT.splitlines() if ln.startswith("- 总条数")][0],
+      "- 总条数：14 ｜ 板块 A：**1** ｜ 板块 B：**13**")
+import json as _json359                                        # noqa: E402
+_M493_COUNTS = _json359.loads(
+    _M493_REPORT.split("<!-- live_hunt_counts: ", 1)[1].split(" -->", 1)[0])
+check("M493：live_hunt_counts BOARD_A/BOARD_B 未因雷达改变",
+      (_M493_COUNTS["BOARD_A"], _M493_COUNTS["BOARD_B"]), (1, 13))
 
 check("M148：失败清单为空", len(FAILS), 0)
 

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import time
 from pathlib import Path
@@ -129,6 +130,94 @@ def _row_b(i: int, r: dict) -> str:
             f"{matched} | {reason} | {evidence} |")
 
 
+# ---------------- M493：B 板高敏写接口雷达（只读视图） ----------------
+#
+# 野仓里 UNVERIFIED_WILD_AUTHZ 是"没查到兄弟鉴权反差、也非 /admin"的裸
+# authz，人工复核时最该先看的是**破坏性/权限/数据进出**那几个写接口。
+# 本小节只从板块 B 的同源 records 派生，**不进入 A 板、不改任何计数**：
+#   · 仅 noise_code == UNVERIFIED_WILD_AUTHZ（AUTHZ_CLASS_OR_BASE_GUARD
+#     等其它降噪码一律排除）；
+#   · unit / 方法 / 路由命中高敏写操作关键词；
+#   · 每仓最多 5 条，按 (关键词权重, 命中数, r90) 降序。
+# r90 = 90 − HEAD 距今天数（0–90，越大越新），用于同权重下先看新代码。
+RADAR_NOISE_CODE = "UNVERIFIED_WILD_AUTHZ"
+RADAR_MAX_PER_REPO = 5
+RADAR_KEYWORDS: tuple[tuple[str, int], ...] = (
+    ("delete", 3), ("remove", 3), ("grant", 3), ("assign", 3),
+    ("role", 3), ("perm", 3), ("admin", 3), ("password", 3),
+    ("reset", 3),
+    ("upload", 2), ("install", 2), ("import", 2), ("export", 2),
+    ("config", 1), ("save", 1), ("updatestatus", 1),
+)
+# 读/判定语义的方法名不进"高敏写接口"雷达：`hasCreatePermission` 命中
+# `perm` 但它是权限**检查**，不是写接口（CordysCRM 实测），混进来会稀释雷达。
+_RADAR_READ_PREFIX_RE = re.compile(
+    r"(?i)^(?:has|is|can|check|get|list|query|view|search|count|find|"
+    r"select|read|show|page|preview)")
+
+
+def _radar_r90(rec: dict) -> float:
+    age = _age_days(rec)
+    if age >= 999999.0:
+        return 0.0
+    return round(max(0.0, 90.0 - age), 1)
+
+
+def _radar_weight(rec: dict) -> tuple[int, int]:
+    unit = str(rec.get("unit") or "")
+    method = unit.rsplit(".", 1)[-1].split("#", 1)[0]
+    if _RADAR_READ_PREFIX_RE.match(method):
+        return 0, 0
+    text = " ".join([unit, *(str(r) for r in (rec.get("routes") or []))]).lower()
+    hits = [w for kw, w in RADAR_KEYWORDS if kw in text]
+    if not hits:
+        return 0, 0
+    return max(hits), len(hits)
+
+
+def _radar_rows(records: list[dict]) -> dict[str, list[dict]]:
+    """按仓分组的高敏写接口（每仓 ≤5，仅 UNVERIFIED_WILD_AUTHZ）。"""
+    groups: dict[str, list[dict]] = {}
+    for r in records:
+        if r.get("noise_code") != RADAR_NOISE_CODE:
+            continue
+        weight, hits = _radar_weight(r)
+        if weight <= 0:
+            continue
+        groups.setdefault(str(r.get("repo") or "?"), []).append(
+            {**r, "_radar_weight": weight, "_radar_hits": hits,
+             "_r90": _radar_r90(r)})
+    out: dict[str, list[dict]] = {}
+    for repo, rows in groups.items():
+        rows.sort(key=lambda x: (-x["_radar_weight"], -x["_radar_hits"],
+                                 -x["_r90"], str(x.get("unit") or "")))
+        out[repo] = rows[:RADAR_MAX_PER_REPO]
+    return out
+
+
+def _render_radar(records: list[dict]) -> list[str]:
+    """高敏写接口雷达小节（只读、不计入 A、不改 by_status）。"""
+    groups = _radar_rows(records)
+    lines = [
+        "", "### 高敏写接口雷达（仅 `UNVERIFIED_WILD_AUTHZ`，不计入 A）", "",
+        "> 只读视图：与板块 B 同源 records，不改变 A/B 分板与 `by_status` 计数。",
+        "> 关键词权重：delete/remove/assign/grant/role/perm/admin/password/reset"
+        " > upload/install/import/export > config/save/updateStatus；",
+        "> `r90` = 90 − HEAD 距今天数（0–90，越大越新）；每仓最多 "
+        f"{RADAR_MAX_PER_REPO} 条。", "",
+    ]
+    if not groups:
+        lines.append("- （本轮无命中）")
+        return lines
+    for repo in sorted(groups):
+        for r in groups[repo]:
+            lines.append(
+                f"- {repo} / {r.get('unit', '')} / "
+                f"{r.get('file', '')}:{r.get('line', 0)} / "
+                f"r90={r.get('_r90', 0.0):.1f}")
+    return lines
+
+
 def render_report(records: list[dict], generated_at: str | None = None,
                   header_extra: str = "",
                   with_confidence: bool = False,
@@ -187,6 +276,8 @@ def render_report(records: list[dict], generated_at: str | None = None,
     lines += [_row_b(i, r) for i, r in enumerate(b, 1)]
     if not b:
         lines.append("| — | — | — | — | — | — | — | — |")
+    # M493：板块 B 末尾的高敏写接口雷达（只读视图，不计入 A/不改进数）。
+    lines += _render_radar(b)
     lines += ["", "## 对账", "",
               "| 板块 | 行数 |", "|---|---|",
               f"| A（{STATUS_FRESH}） | {len(a)} |",

@@ -56,6 +56,13 @@ class CodeUnit:
     #   曾让 Skeptic 改读 own_body，结果 XSS.safe 只剩 `return encode(xss);`，
     #   而 encode 的逐字符转义体在 source_code 里 —— 质检员看不见清洗逻辑，
     #   本该推翻的误报被放过。
+    #
+    # M492：入口类型。HTTP controller / Servlet / 路由函数为 "http"；
+    # MCP / AI Agent Tool（`implements Tool`、Spring AI `@Tool`、
+    # Python `@mcp.tool` / `@server.call_tool` / `@tool`）为 "mcp_tool"。
+    # 下游可据此把"工具调用面"与"HTTP 路由面"分开统计，避免把
+    # `QueryRecords.tool(String arguments)` 当成 Controller 或在报告里混淆。
+    entry_kind: str = "http"
 
 
 @dataclass

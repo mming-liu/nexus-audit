@@ -139,6 +139,27 @@ SERVLET_METHODS = {"doGet", "doPost", "doPut", "doDelete", "doPatch", "service"}
 HTTP_VERB_OF = {"doGet": "GET", "doPost": "POST", "doPut": "PUT",
                 "doDelete": "DELETE", "doPatch": "PATCH"}
 
+# ---- M492：MCP / AI Agent Tool 入口发现 ----
+#
+# 真实项目里 MCP 工具不是 HTTP controller：
+#     public class QueryRecords implements Tool {
+#         @Override public Object tool(String arguments) throws Exception { … }
+#     }
+# 它没有 @RestController / 路由注解，`_slice_file` 一个单元都不会产出
+# （rebuild 的 `core/aibot2/tool/*.java` 共 25 个类，实测 0 单元）。
+#
+# 判据只认显式契约，不泛扫 `ToolUtil` 这类工具类：
+#   · `implements Tool` / `McpTool` / `FunctionTool`（词边界，ToolHelper 不中）；
+#   · 或方法/类带 Spring AI / LangChain4j 的 `@Tool` 注解。
+# 执行方法取 `execute` / `call` / `run` / `invoke` / `tool`（rebuild 的
+# Tool 接口方法就叫 `tool`）或带 `@Tool` 的方法。
+MCP_TOOL_IMPL_RE = re.compile(
+    r"\bclass\s+([A-Za-z_]\w*)\b[^{]*?\bimplements\b[^{]*?"
+    r"\b(?:[A-Za-z_]\w*\s*\.\s*)*"
+    r"(?P<iface>McpTool|FunctionTool|Tool)\b")
+MCP_TOOL_ANN_RE = re.compile(r"@\s*(?:[A-Za-z_]\w*\s*\.\s*)*Tool\b")
+MCP_EXEC_METHODS = {"execute", "call", "run", "invoke", "tool"}
+
 
 def _brace_match(text: str, open_idx: int) -> int:
     """从 open_idx 处的 '{' 起做花括号配平，返回匹配的 '}' 下标（找不到返回 -1）。"""
@@ -927,7 +948,19 @@ class JavaSlicer:
             if not text:
                 continue
             units.extend(self._slice_file(java, text))
+            # M492：MCP / AI Agent Tool 类（`implements Tool` / `@Tool`）
+            units.extend(self._mcp_tool_units(java, text))
         units.extend(self._router_function_units(root))
+        # 同一文件里 Controller + Tool 双身份时，按 (file, unit_name) 去重
+        _uniq: List[CodeUnit] = []
+        _seen: set[tuple[str, str]] = set()
+        for u in units:
+            key = (str(u.file_path), u.unit_name)
+            if key in _seen:
+                continue
+            _seen.add(key)
+            _uniq.append(u)
+        units = _uniq
         self._attach_chains(units)
         self._mark_global_authz(root, units)
         self._mark_param_validated(root, units)
@@ -1238,6 +1271,111 @@ class JavaSlicer:
             yield p
 
     # ---------- 单文件切片 ----------
+
+    def _mcp_tool_units(self, path: Path, text: str) -> List[CodeUnit]:
+        """M492：MCP / AI Agent Tool 类 → `entry_kind="mcp_tool"` 审计单元。
+
+        只认显式 Tool 契约（`implements Tool/McpTool/FunctionTool` 或
+        `@Tool` 注解），不把 `ToolUtil` / `DateUtils` 这类普通工具类当入口。
+        核心执行方法（`execute/call/run/invoke/tool` 或 `@Tool`）各自成单元，
+        同文件其它方法作为辅助方法拼进切片（SQL sink 常在 `queryByName`
+        这类私有 helper 里）。
+        """
+        out: List[CodeUnit] = []
+        for cm in MCP_TOOL_IMPL_RE.finditer(text):
+            cls_name, iface = cm.group(1), cm.group("iface")
+            head = text[max(0, cm.start() - 600): cm.start()]
+            if CTRL_KIND_RE.search(head):
+                continue                 # HTTP Controller 已有路由单元，不混标
+            class_open = text.find("{", cm.end())
+            if class_open < 0:
+                continue
+            class_close = _brace_match(text, class_open)
+            if class_close < 0:
+                continue
+            cbody = text[class_open + 1: class_close]
+            methods = self._scan_java_methods(cbody, text, class_open)
+            if not methods:
+                continue
+            execs: list[tuple[str, int, int, str, list[str]]] = []
+            helpers: list[str] = []
+            for name, start, end, src, anns in methods:
+                is_exec = (name in MCP_EXEC_METHODS
+                           and re.search(r"\bpublic\b", src[:200]))
+                if not is_exec and any(MCP_TOOL_ANN_RE.match(a) for a in anns):
+                    is_exec = True
+                if is_exec:
+                    execs.append((name, start, end, src, anns))
+                elif src not in helpers:
+                    helpers.append(src)
+            if not execs:
+                continue
+            helper_src = "\n\n".join(helpers)
+            occur: dict[str, int] = {}
+            for name, start, end, src, anns in execs:
+                occur[name] = occur.get(name, 0) + 1
+                unit_name = (f"{cls_name}.{name}" if occur[name] == 1
+                             else f"{cls_name}.{name}#{occur[name]}")
+                decorators = ["@mcp_tool", f"implements {iface}"]
+                decorators += [a for a in anns if MCP_TOOL_ANN_RE.match(a)]
+                source = (f"// MCP-Tool: {cls_name} implements {iface}\n"
+                          f"// Entry-Kind: mcp_tool\n" + src)
+                if helper_src:
+                    source += ("\n\n// ---- 同文件辅助方法 ----\n"
+                               + helper_src)
+                out.append(CodeUnit(
+                    file_path=str(path),
+                    language=self.language,
+                    unit_name=unit_name,
+                    start_line=start,
+                    end_line=end,
+                    decorators_or_modifiers=decorators,
+                    called_symbols=self._called_symbols(src),
+                    source_code=source,
+                    own_body=src,
+                    route_path="",
+                    entry_kind="mcp_tool"))
+        return out
+
+    def _scan_java_methods(self, cbody: str, text: str,
+                           base: int) -> list[tuple[str, int, int, str, list[str]]]:
+        """扫描类体里的方法，返回 [(名字, 起始行, 结束行, 源, 注解)]。"""
+        methods: list[tuple[str, int, int, str, list[str]]] = []
+        occupied: list[tuple[int, int]] = []
+        cands = []
+        for m in METHOD_RE.finditer(cbody):
+            ret_type, name = m.group(1).strip(), m.group(2)
+            if name in {"if", "for", "while", "switch", "catch", "return", "new"}:
+                continue
+            if ret_type in {"else", "try", "do"}:
+                continue
+            paren_open = m.end() - 1
+            paren_close = _match_paren(cbody, paren_open)
+            if paren_close == -1:
+                continue
+            after = cbody[paren_close + 1: paren_close + 400]
+            body_off = re.match(r"\s*(?:throws\s+[\w\s,\.]+?)?\s*\{", after)
+            if not body_off:
+                continue
+            open_idx = paren_close + 1 + body_off.end() - 1
+            close_idx = _brace_match(cbody, open_idx)
+            if close_idx == -1:
+                continue
+            cands.append((m, ret_type, name, open_idx, close_idx))
+        cands.sort(key=lambda c: c[4] - c[3], reverse=True)
+        for m, ret_type, name, open_idx, close_idx in cands:
+            if any(a <= m.start(2) <= b for a, b in occupied):
+                continue
+            occupied.append((open_idx, close_idx))
+            line_start = cbody.rfind("\n", 0, m.start(2)) + 1
+            decl_idx, anns = self._collect_annotations_upward(cbody, line_start)
+            abs_start = base + decl_idx
+            abs_end = base + close_idx
+            methods.append((name, _line_of(text, abs_start),
+                            _line_of(text, abs_end),
+                            cbody[decl_idx:close_idx + 1], anns))
+        methods.sort(key=lambda t: (t[1], t[2]))
+        return methods
 
     def _slice_file(self, path: Path, text: str) -> List[CodeUnit]:
         self._current_file = path.resolve()      # 供跨文件注入时排除本文件

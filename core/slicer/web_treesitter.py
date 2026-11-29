@@ -252,6 +252,8 @@ _ROUTE_DECORATOR_NAMES = frozenset({
     "api_view", "api_route", "mapping", "websocket", "require_http_methods",
     "detail_route", "list_route", "expose", "method_decorator",
 })
+# M492：MCP / AI Agent Tool 装饰器（只认末段标识符，见 `_is_mcp_tool_decorator`）。
+_MCP_TOOL_DECORATOR_NAMES = frozenset({"tool", "call_tool", "mcp_tool"})
 _DECORATOR_IDENT_RE = re.compile(
     r"^@\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)")
 
@@ -322,6 +324,43 @@ class WebTreeSitterSlicer:
                     source_code=src, own_body=body, route_path=path))
         return out
 
+    def _is_mcp_tool_decorator(self, deco: str) -> bool:
+        """装饰器是否显式声明 MCP / Agent Tool（M492）。
+
+        只看**末段标识符**：`@mcp.tool` → tool，`@server.call_tool` →
+        call_tool，LangChain `@tool` → tool。`@toolbar` / `@tooling` 不中。
+        """
+        m = _DECORATOR_IDENT_RE.match((deco or "").strip())
+        if not m:
+            return False
+        dotted = m.group(1).lower()
+        if dotted.startswith(("click.", "typer.")):
+            return False
+        return dotted.rsplit(".", 1)[-1] in _MCP_TOOL_DECORATOR_NAMES
+
+    def _mcp_tool_units(self, indexer: SymbolIndexer,
+                        existing: list) -> list:
+        """M492：把显式 Tool 装饰的函数补成 `entry_kind="mcp_tool"` 单元。
+
+        严控降噪：只收 `@mcp.tool` / `@server.call_tool` / `@tool` 这类
+        显式装饰器，不泛扫普通工具函数；已在路由集里的单元不重复添加。
+        """
+        seen = {(u.file_path, u.unit_name) for u in existing}
+        out = []
+        for u in indexer.to_code_units():
+            if not any(self._is_mcp_tool_decorator(d)
+                       for d in u.decorators_or_modifiers):
+                continue
+            key = (u.file_path, u.unit_name)
+            if key in seen:
+                continue
+            seen.add(key)
+            u.entry_kind = "mcp_tool"
+            u.source_code = "// Entry-Kind: mcp_tool\n" + (u.source_code or "")
+            self._expand_helpers(indexer, u)
+            out.append(u)
+        return out
+
     def extract_entry_units(self, repo_path: str | Path | None = None) -> List[CodeUnit]:
         """提取带路由装饰器的入口函数为 CodeUnit。
 
@@ -363,6 +402,10 @@ class WebTreeSitterSlicer:
         # M252：Starlette 对象式路由表（Route/Mount）
         by_name = {u.unit_name: u for u in units}
         filtered = filtered + self._starlette_route_units(repo, by_name, filtered)
+        # M492：MCP / AI Agent Tool 装饰函数（`@mcp.tool` /
+        # `@server.call_tool` / LangChain `@tool`）。追加式：既有路由集
+        # 原样保留，只把显式 Tool 装饰器命中的函数补成入口单元。
+        filtered = filtered + self._mcp_tool_units(indexer, filtered)
         # M137：装饰器守卫证据头（flasky 的 `@permission_required` /
         # `@admin_required`）。放在**展开之后**：守卫装饰器不是被调函数，
         # BFS 不会把它的实现体带进来，必须单独贴。

@@ -917,6 +917,40 @@ def _redir_args_non_free(src: str, target: str) -> bool:
     return True
 
 
+# M491：重定向 URL 里**显式拼接**了敏感凭据 / CSRF token。
+# `FilePreviewer.ooPreview` 的 Location 是
+#   `/filex/download/...?_csrfToken=<token>`
+# 目标是服务端域名 + 外部 src 拼出来的，host 换不掉，但凭据确实随 302 外发。
+# 这类跳转不能被 SERVER_BUILT_REDIRECT（"host 由服务端决定"）压回 B，
+# 否则真泄漏会静默消失。
+_REDIR_SENSITIVE_PARAM_RE = re.compile(
+    r"(?i)(?:_csrf\w*|csrf_?token|xsrf_?token|access_token|refresh_token|"
+    r"id_token|session_?id|jsessionid|bearer|jwt|api_?key|client_?secret|"
+    r"access_?key)")
+
+
+def _leaks_sensitive_redirect_token(text: str) -> bool:
+    """文本里是否有敏感参数被 `+` / String.format / append 拼进 URL。
+
+    必须是 **URL/查询串形态**（拼进带 `?` / `&` / `=` / `http(s)://` 的
+    字面量）。只写 `map.put("csrfToken", "sk:" + shareKey)` 这类模板变量
+    赋值不算 —— FileShareController 就有一行，按裸关键词会把它误当成
+    Location 泄漏，把 M488 已压 B 的分享跳转重新拉回 A。
+
+    按窗口判而不是按行：`String.format(` 与 URL 字面量常分两行写。
+    """
+    if not text:
+        return False
+    for m in _REDIR_SENSITIVE_PARAM_RE.finditer(text):
+        window = text[max(0, m.start() - 200): m.end() + 200]
+        if not ("+" in window or ".format(" in window
+                or ".append(" in window):
+            continue
+        if re.search(r'"[^"]*(?:\?|&|=|https?://)[^"]*"', window):
+            return True
+    return False
+
+
 def _repo_serves_uploads(repo_root: Path | None) -> bool:
     """仓内是否把上传目录挂成静态目录（M375）。
 
@@ -1480,20 +1514,28 @@ def classify(record: dict, repo_root: Path | None = None) -> dict:
                                        "不是开放重定向")}
             _block = (_java_method_block(_rsrc, _ru.rsplit(".", 1)[-1])
                       if _rf.endswith(".java") else _rsrc)
+            # M491：Location 里显式拼了 `_csrfToken` / `access_token` 等凭据参数
+            # 时，不允许再用"host 由服务端决定"把真泄漏压回 B。
+            # 用整文件兜底：拼接点常在同类 helper（`getFileFullUrl`）里，
+            # 单方法块只看得到一行 `sendRedirect(previewUrl)`。
+            _token_leak = (_leaks_sensitive_redirect_token(_block)
+                           or _leaks_sensitive_redirect_token(_rsrc))
             _targets = _redir_targets(_block)
             if _redirect_from_referer(_block, _targets):
                 return {"blocked": True, "code": REFERER_OPEN_REDIRECT,
                         "reason": ("跳转目标取自 Referer 头（自引用跳转），"
                                    "外部域名不可由参数注入，低危")}
             for _t in _targets:
-                if (_SERVER_URL_HELPER_RE.search(_t)
+                if (not _token_leak
+                        and _SERVER_URL_HELPER_RE.search(_t)
                         and _redir_args_non_free(_block, _t)):
                     return {"blocked": True, "code": SERVER_BUILT_REDIRECT,
                             "reason": ("跳转目标由服务端 URL 构造 helper 产出，"
                                        "实参为常量/布尔/非自由文本，"
                                        "外部域名不可控")}
             # M488：签名 URL / CDN 直链 / 相对内部路由 —— 目标由服务端构造。
-            if _signed_or_internal_redirect(_block, _rsrc):
+            if (not _token_leak
+                    and _signed_or_internal_redirect(_block, _rsrc)):
                 return {"blocked": True, "code": SERVER_BUILT_REDIRECT,
                         "reason": ("跳转目标是服务端云存储/CDN 签名 URL"
                                    "（QiniuCloud.makeUrl / presigned）或相对"
