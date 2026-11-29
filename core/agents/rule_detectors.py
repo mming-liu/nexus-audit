@@ -349,18 +349,22 @@ _JAVA_WEAK_HASH_CALL_RE = re.compile(
 _WEAK_HASH_CALL_RE = re.compile(
     rf"(?:{_PY_WEAK_HASH_CALL_RE.pattern})|"
     rf"(?:{_JAVA_WEAK_HASH_CALL_RE.pattern})", re.I)
-_HASH_NOSEC_RE = re.compile(r"#\s*nosec\b", re.I)
+_HASH_NOSEC_RE = re.compile(
+    r"#\s*nosec\b|#\s*noqa\s*:\s*S324\b", re.I)
 _HASH_USED_FOR_SECURITY_FALSE_RE = re.compile(
     r"usedforsecurity\s*=\s*False", re.I)
-# M483：内容寻址/文件去重命名词。ani-rss 的
+# M488：内容寻址/文件去重命名词。ani-rss 的
 # `String s = SecureUtil.md5(tempFile); String saveName = s + "." + extName;`
 # 一行之内就把"哈希 = 落盘名"说清楚了，窗口取 [i-1 .. i+2] 即可覆盖。
 _HASH_NON_SECURITY_CONTEXT_RE = re.compile(
     r"cache|etag|W/\"|fingerprint|content_hash|checksum|dedup|"
     r"saveName|fileName|extName|tempFile|MultipartFile|fileKey|objectKey|"
     r"redisKey|queryCondition", re.I)
+# M488：`auth` 必须按词首匹配 —— MovieClaw theme_file 只是抛了
+# `UnauthorizedException`（"Unauthorized" 里的 auth 不在词首），却把整条
+# ETag 的 md5 判成密码学用途。`oauth` 仍单列（它本身不含 \bauth）。
 _HASH_SECURITY_CONTEXT_RE = re.compile(
-    r"password|passwd|pwd|token|secret|sign|hmac|auth", re.I)
+    r"password|passwd|pwd|token|secret|sign|hmac|\bauth\w*|oauth", re.I)
 # M483：注解行不参与安全语境判定。ani-rss 的上传入口挂 `@Auth`，整词
 # `auth` 会让"缓存键/落盘名"判据直接失效；而 `@Auth` 是**入口权限**，
 # 不是"这段哈希为鉴权服务"的证据（后者只会出现在方法体里）。
@@ -1361,6 +1365,43 @@ def _sql_builder_placeholder_only(source: str) -> bool:
     return False
 
 
+def _sql_constant_prefix_param_query(body: str) -> bool:
+    """M488：局部常量 SQL 前缀 + 字面量片段 + `?` 占位符 + setParameter。
+
+    rebuild `ClassificationController.loadDataItems` 形态：
+
+        String baseSql = "select … where dataId = ? and ";
+        Application.createQuery(baseSql + "parent = ? order by code,name")
+                .setParameter(1, dataId).setParameter(2, parentId).array();
+
+    拼接两端都是字面量，动态值全部走 `.setParameter(...)` 绑定 —— 参数化
+    查询，不是注入。只认"变量=纯字面量 + 片段=纯字面量 + 链上立即 setParameter"
+    三条件同时成立；任何一段掺入变量就退回原判。
+    """
+    if ".setParameter(" not in body:
+        return False
+    for m in re.finditer(
+            r"\bString\s+([A-Za-z_]\w*)\s*=\s*\"([^\"]*)\"\s*;", body):
+        var, sql0 = m.group(1), m.group(2)
+        if "?" not in sql0:
+            continue
+        for call in re.finditer(
+                rf"\bcreateQuery\s*\(\s*{re.escape(var)}\s*"
+                rf"(?:\+\s*\"([^\"]*)\")?\s*\)", body):
+            frag = call.group(1) or ""
+            if "${" in frag or "${" in sql0:
+                continue
+            tail = body[call.end(): call.end() + 300]
+            if not re.match(r"\s*\.\s*setParameter\s*\(", tail):
+                continue
+            chain = body[call.start(): call.end() + 300]
+            # 链上出现 `+ 变量` 就不再是纯字面量拼接
+            if re.search(r'\+\s*(?!")[A-Za-z_]\w*', chain):
+                continue
+            return True
+    return False
+
+
 def sqli_verdict(source: str) -> bool | None:
     body = entry_body(source)
     impl = _impl_segment(source)
@@ -1378,6 +1419,10 @@ def sqli_verdict(source: str) -> bool | None:
             and re.search(r"params\s*\.\s*add\s*\(", source)
             and re.search(r"whereSql", source)
             and re.search(r"\?\s*", source)):
+        return False
+    # M488：局部常量 SQL 前缀 + 字面量片段 + ? 占位符 + setParameter 绑定
+    # （rebuild ClassificationController.loadDataItems 的参数化查询）。
+    if _sql_constant_prefix_param_query(body):
         return False
     # C) 白名单过滤优先：入参被全串白名单约束过，后续拼接不构成注入。
     #    这里曾经要求"必须同时出现 sqlFilter/checkSql/isValidOrder 这几个名字之一"，
@@ -6013,6 +6058,40 @@ def _single_segment_pathvar_params(source: str) -> set[str]:
     return set(_PATHVAR_PARAM_RE.findall(sig))
 
 
+_NIO_NORMALIZE_RE = re.compile(r"\.\s*normalize\s*\(\s*\)")
+_NIO_WHITELIST_IF_RE = re.compile(
+    r"if\s*\(\s*!\s*([A-Za-z_]\w*)\s*\.\s*startsWith\s*\(\s*([A-Za-z_]\w*)\s*\)\s*\)")
+
+
+def _nio_normalize_whitelist(body: str) -> bool:
+    """M488：Java NIO 规范化 + 前缀白名单 + 中止分支。
+
+    形态（MyProject-SDAgent `loadFromDirectory`）：
+
+        Path target = Paths.get(path).toAbsolutePath().normalize();
+        Path root = Paths.get(importRoot).toAbsolutePath().normalize();
+        if (!target.startsWith(root)) {
+            throw new BusinessException(…);   // 中止
+        }
+        … load(target.toString()) …
+
+    旧 `PATH_SAFE_RE` 只认链式 `normalize().startsWith(...)`，赋值后再比较
+    的写法整类漏过，于是把已做白名单校验的入口判成路径穿越。
+    """
+    if not _NIO_NORMALIZE_RE.search(body):
+        return False
+    for m in _NIO_WHITELIST_IF_RE.finditer(body):
+        var = m.group(1)
+        seg = body[m.end(): m.end() + 300]
+        if not re.search(r"\b(?:throw|return)\b", seg):
+            continue
+        if re.search(rf"\b{re.escape(var)}\s*=[^;]{{0,240}}?\.\s*"
+                     rf"(?:toAbsolutePath\s*\(\s*\)\s*\.\s*)?"
+                     rf"normalize\s*\(\s*\)", body):
+            return True
+    return False
+
+
 def pathtraver_verdict(source: str) -> bool | None:
     body = entry_body(source)
     if not body:
@@ -6146,6 +6225,9 @@ def pathtraver_verdict(source: str) -> bool | None:
 
     # 1) 规范化 + 前缀校验 / 只取文件名 → 目录逃逸被物理阻断
     if PATH_SAFE_RE.search(body):
+        return False
+    # 1a) M488：Java NIO 赋值式白名单（normalize 后再 if (!x.startsWith(root))）。
+    if _nio_normalize_whitelist(body):
         return False
 
     # 1c) 只取「最后一个点之后」的后缀再落盘 → `..` 在几何上拼不出来。
@@ -11642,7 +11724,11 @@ def _entry_region(source: str) -> str:
 _PY_REFLECT_SINKS = (
     r"\bimportlib\s*\.\s*import_module\s*\(\s*([^,)]*)",
     r"\b__import__\s*\(\s*([^,)]*)",
-    r"\bgetattr\s*\(\s*[^,]+,\s*([^,)]*)",
+    # M488：`getattr(await db.get(Model, id), "email", None)` —— 第一实参里有
+    # 嵌套调用（含逗号）时，旧的 `[^,]+` 会把逗号后的 `current_user_id`
+    # 当成"属性名"，把字面量属性误判成动态反射（access ×3 的假阳根因）。
+    # 允许一层嵌套括号，再取第二个实参。
+    r"\bgetattr\s*\(\s*(?:[^(),]|\([^()]*\))+,\s*([^,)]*)",
     r"\bglobals\s*\(\s*\)\s*\[\s*([^\]]+)\]",
 )
 _JAVA_REFLECT_SINKS = (
@@ -11721,7 +11807,14 @@ def _reflect_whitelisted(prefix: str, var: str) -> bool:
     容器在同一条语句里约束了 var）。
     字符过滤（replace/正则）不算 —— 它能改内容但不限定**取值集合**。
     """
-    if not var or not re.fullmatch(r"[A-Za-z_]\w*", var):
+    if not var:
+        return False
+    # M488：枚举成员取值（`getattr(RoleGroupMap, q_args.order_by.value)`）。
+    # `.value` 只存在于 Enum 成员上，Pydantic 模型字段的取值集合由类型限定。
+    # 必须在"裸标识符"门禁之前 —— 带点的 var 也要认。
+    if re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w+)*\.value", var):
+        return True
+    if not re.fullmatch(r"[A-Za-z_]\w*", var):
         return False
     v = re.escape(var)
     if re.search(rf"\b[A-Za-z_]\w*\s*\.\s*contains\s*\(\s*{v}\s*\)", prefix):
@@ -11741,6 +11834,20 @@ def _reflect_whitelisted(prefix: str, var: str) -> bool:
     if re.search(rf"\b(?:operation_names|api_mapping|method_to_api_mapping|"
                  rf"enum_values|allowed_values|valid_operations)\b"
                  rf"[^\n]{{0,200}}?\b{v}\b", prefix, re.I):
+        return True
+    # M488：Pydantic 字段白名单 —— `for k in body.model_fields_set:` /
+    # `fields_set = body.model_fields_set` 后 `for k in fields_set:` /
+    # `if "x" in body.__fields_set__`。字段名由请求体模型决定，不是自由文本。
+    if re.search(rf"for\s+{v}\s+in\s+[A-Za-z_]\w*(?:\.[A-Za-z_]\w+)*"
+                 rf"\s*\.\s*(?:model_fields_set|__fields_set__)\b", prefix):
+        return True
+    for _loop in re.finditer(rf"for\s+{v}\s+in\s+([A-Za-z_]\w*)", prefix):
+        _src = _loop.group(1)
+        if re.search(rf"\b{_src}\s*=\s*[^\n]{{0,120}}?"
+                     rf"\.\s*(?:model_fields_set|__fields_set__)", prefix):
+            return True
+    # M488：字面量元组/列表循环（`for k in ("name", "description")`）。
+    if re.search(rf"for\s+{v}\s+in\s*\(\s*[\"']", prefix):
         return True
     return False
 
@@ -11801,14 +11908,16 @@ def unsafe_reflection_verdict(source: str) -> bool | None:
         dyn = _reflect_dynamic(arg, params, body)
         if dyn is False:
             continue                       # 常量：明确安全
+        # M488：白名单先于"来源判不出"—— `for k in ("name", …)` 的循环变量
+        # 动态来源判不出，但取值集合已被字面量元组锁死，不该退成 unknown。
+        prefix = body[:m.start()]
+        if _reflect_whitelisted(prefix, arg):
+            continue
         if dyn is None:
             saw_unknown = True
             continue
         if arg in _literal_params:
             continue                       # 类型层已限定取值集合
-        prefix = body[:m.start()]
-        if _reflect_whitelisted(prefix, arg):
-            continue
         return True
     return None if saw_unknown else False
 
@@ -12631,7 +12740,99 @@ def csrf_disabled_verdict(source: str) -> bool | None:
 _JAVA_REGEX_COMPILE_RE = re.compile(
     r"\bPattern\s*\.\s*compile\s*\(\s*([^)]*)\)")
 _JAVA_REGEX_MATCHES_RE = re.compile(
-    r"\b([A-Za-z_]\w*)\s*\.\s*matches\s*\(\s*([^)]*)\)")
+    r"\b([A-Za-z_]\w*)\s*\.\s*matches\s*\(")
+
+
+def _balanced_call_args(text: str, open_paren: int) -> str:
+    """从 `(` 位置取到配对 `)` 的实参文本（忽略字符串/字符字面量与嵌套）。"""
+    depth = 0
+    quote = ""
+    i = open_paren
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+        elif ch in "\"'":
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_paren + 1:i]
+        i += 1
+    return ""
+
+
+def _split_top_args(args: str) -> list[str]:
+    """按顶层逗号切实参（忽略嵌套括号/字符串内的逗号）。"""
+    out: list[str] = []
+    depth = 0
+    quote = ""
+    buf: list[str] = []
+    i = 0
+    while i < len(args):
+        ch = args[i]
+        if quote:
+            buf.append(ch)
+            if ch == "\\" and i + 1 < len(args):
+                buf.append(args[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+        elif ch in "\"'":
+            quote = ch
+            buf.append(ch)
+        elif ch in "([{":
+            depth += 1
+            buf.append(ch)
+        elif ch in ")]}":
+            depth -= 1
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            out.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    if buf or out:
+        out.append("".join(buf).strip())
+    return [x for x in out if x]
+
+
+def _java_regex_arg_verdict(source: str, body: str, arg: str) -> bool | None:
+    """M488：对齐 M446 —— 只有形参/受控局部变量才算污点，常量判安全。"""
+    if not arg:
+        return None
+    if re.fullmatch(r"\"[^\"]*\"|'[^']*'", arg) or "Pattern.quote" in arg:
+        return False
+    if re.search(r"request\s*\.", arg):
+        return True
+    if not re.fullmatch(r"[A-Za-z_]\w*", arg):
+        return None
+    # 全大写 / static final 常量：取值集合在编译期固定，不是用户可控模式。
+    if re.fullmatch(r"[A-Z][A-Z0-9_]*", arg):
+        return False
+    if re.search(rf"\bstatic\s+final\s+[\w<>\[\],.?]+\s+{re.escape(arg)}\b",
+                 source):
+        return False
+    params = set(_bare_params(_entry_signature(source) or source))
+    if arg in params:
+        return True
+    rhs = _last_assign_rhs(body, arg)
+    if rhs:
+        if re.fullmatch(r"\"[^\"]*\"", rhs.strip()):
+            return False
+        if "request." in rhs or any(
+                re.search(rf"\b{re.escape(p)}\b", rhs) for p in params):
+            return True
+        return None
+    return False
 
 
 def regex_dos_verdict(source: str) -> bool | None:
@@ -12661,15 +12862,28 @@ def regex_dos_verdict(source: str) -> bool | None:
                 return None
             return False
         return None
-    m = _JAVA_REGEX_COMPILE_RE.search(body) or _JAVA_REGEX_MATCHES_RE.search(body)
-    if not m:
-        return None
-    arg = (m.group(2) if m.re is _JAVA_REGEX_MATCHES_RE else m.group(1)).strip()
-    if re.fullmatch(r"\"[^\"]*\"|'[^']*'", arg) or "Pattern.quote" in arg:
-        return False
-    if re.fullmatch(r"[A-Za-z_]\w*", arg) or re.search(r"request\s*\.", arg):
-        return True
-    return None
+    m = _JAVA_REGEX_COMPILE_RE.search(body)
+    if m:
+        arg = m.group(1).strip()
+    else:
+        mm = _JAVA_REGEX_MATCHES_RE.search(body)
+        if not mm:
+            return None
+        recv = mm.group(1)
+        # M488：`passwordEncoder.matches(raw, encoded)` 是密码比对，不是正则。
+        # 旧实现把两个实参都当模式，`request.getOldPassword()` 直接判 True
+        # （MyProject-SDAgent changePassword 假阳）。
+        if re.search(r"(?:password|encoder|matcher|passwd)", recv, re.I):
+            return False
+        if re.search(rf"\b(?:[A-Za-z_]\w*PasswordEncoder|PasswordEncoder)\s+"
+                     rf"{re.escape(recv)}\b", source):
+            return False
+        _open = mm.end() - 1     # 正则末尾就是 '('
+        _args = _balanced_call_args(body, _open) if _open >= 0 else ""
+        if len(_split_top_args(_args)) != 1:
+            return False          # 多实参 = 哈希/密码比对，不是 String.matches
+        arg = _args.strip()
+    return _java_regex_arg_verdict(source, body, arg)
 
 
 

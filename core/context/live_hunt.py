@@ -117,7 +117,8 @@ def _base_record(repo: Path, slug: str, rc: dict, head: dict,
         "max_head_age_days": max_head_age_days,
         "stale": False,
         "permalink": "", "status": cve_dedup.STATUS_UNKNOWN,
-        "matched_ids": [], "sources": {}, "evidence_urls": [],
+        "matched_ids": [], "matched_items": [], "repo_cve_hints": [],
+        "sources": {}, "evidence_urls": [],
         "checked_at": "",
         "reason": "", "version_evidence": "",
         "triage": _triage_verdict(slug, cat, unit),
@@ -210,7 +211,8 @@ def run_one(repo: Path, *, slug: str | None = None, offline: bool = False,
             class_name=unit.split(".")[0] if "." in unit else "",
             allow_online=(not offline) and dedup_online)
         rec.update({k: dd.get(k, rec.get(k)) for k in
-                    ("status", "matched_ids", "sources", "evidence_urls",
+                    ("status", "matched_ids", "matched_items",
+                     "repo_cve_hints", "sources", "evidence_urls",
                      "checked_at", "coverage")})
         rec["reason"] = dd.get("reason", "")
         out.append(rec)

@@ -677,12 +677,35 @@ def _class_wide_match(unit: str, file: str, text: str) -> bool:
 
 
 def _unit_in_text(unit: str, file: str, text: str) -> bool:
-    """CVE 描述是否精确提到这个方法；不能因为同文件别的 CVE 连坐。"""
+    """CVE 描述是否精确提到这个方法；不能因为同文件别的 CVE 连坐。
+
+    M487：泛化方法名（`query` / `update` / `delete` / `export` …）禁止仅凭
+    裸词命中 CVE 正文 —— 否则 `AnalyticsController.query` 会被任何包含
+    "query" 的 CVE 描述连坐（11-29 CordysCRM 47 条 `DUPLICATE_CVE` 外溢的
+    根因之一）。泛化名必须满足以下任一"带身份"的证据才算命中：
+      1) `ClassName.method` / `ClassName#method` / `ClassName::method`；
+      2) 类名本身是非泛化类且作为整词出现（`_class_wide_match`）；
+      3) 路由路径出现：路径最后一段等于方法名，且前段含类名派生的名词
+         （`/analytics/query` ↔ `AnalyticsController.query`）。
+    """
     key = unit.split(".")[-1].split("#")[0].strip().lower()
     stem = Path(file).stem.lower() if file else ""
     t = (text or "").lower()
+    cls = (unit.rsplit(".", 1)[0].split(".")[-1] if "." in unit else "").strip()
     # 必须按标识符边界匹配：CVE JSON 里的 "VulDB entry created" 曾把
     # `create` 误判成命中（M327）。子串匹配会让 created/creator 连坐。
+    if key and key in _GENERIC_METHODS:
+        if cls and len(cls) >= 4:
+            if re.search(
+                    rf"(?<![A-Za-z0-9_]){re.escape(cls.lower())}"
+                    rf"\s*(?:\.|#|::|/)\s*{re.escape(key)}(?![A-Za-z0-9_])",
+                    t):
+                return True
+        if _class_wide_match(unit, file, text):
+            return True
+        if cls and _route_path_matches(cls, key, t):
+            return True
+        return False
     if key and len(key) > 3 and re.search(
             rf"(?<![A-Za-z0-9_]){re.escape(key)}(?![A-Za-z0-9_])", t):
         return True
@@ -693,6 +716,61 @@ def _unit_in_text(unit: str, file: str, text: str) -> bool:
                 and stem not in _GENERIC_FILE_STEMS
                 and re.search(rf"(?<![A-Za-z0-9_]){re.escape(stem)}"
                               rf"(?![A-Za-z0-9_])", t))
+
+
+def _route_path_matches(cls: str, key: str, text: str) -> bool:
+    """路由路径证据（M487）：`/analytics/query` ↔ `AnalyticsController.query`。"""
+    stem = re.sub(r"(?:Controller|Resource|Endpoint|Api|Handler)$", "",
+                  cls or "", flags=re.I).lower()
+    if len(stem) < 3:
+        return False
+    for m in re.finditer(r"/[A-Za-z0-9_\-./{}:]+", text or ""):
+        segs = [s.lower() for s in m.group(0).strip("/").split("/") if s]
+        if not segs or segs[-1] != key.lower():
+            continue
+        if any(stem in s for s in segs[:-1]):
+            return True
+    return False
+
+
+_AUDIT_ITEM_LIMIT = 5
+
+
+def _item_title(item: dict) -> str:
+    """审计正文摘要（M487）：title/summary 优先，回退 text 前 160 字。"""
+    if not isinstance(item, dict):
+        return ""
+    for k in ("title", "summary", "text"):
+        v = str(item.get(k) or "").strip()
+        if v:
+            return v[:160]
+    return ""
+
+
+def _audit_items(items, source_url: str = "",
+                 limit: int = _AUDIT_ITEM_LIMIT) -> list[dict]:
+    """把源返回的 items 收成可核对的三元组（id / title[:160] / url）。
+
+    M487：旧实现 `sources[name]` 只留 `ids`，报告里"有 ID 无正文"无法核对
+    —— 例如 CordysCRM 的 38 条 CIRCL 命中只有编号，没人知道是哪条公告
+    连坐的。现在每个来源最多留 5 条 `{id,title,url}` 落盘。
+    """
+    out: list[dict] = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        _id = str(item.get("id") or "").strip()
+        if not _id:
+            continue
+        out.append({
+            "id": _id,
+            "title": _item_title(item),
+            "url": str(item.get("url") or source_url or "").strip(),
+        })
+        if len(out) >= max(1, int(limit)):
+            break
+    return out
+
 
 
 # M365：Issue 证据门禁。旧实现只要 `repo:<slug> <method>` 或全网搜索
@@ -911,12 +989,20 @@ def dedup(slug: str, category: str, unit: str, *,
     local = _local_match(slug, aliases, category, unit)
     if local:
         ids = [s.get("id") for s in local if s.get("id")]
+        _items = [{"id": str(s.get("id") or ""),
+                   "title": " · ".join(y for y in (
+                       str(s.get("kind") or ""), str(s.get("category") or ""),
+                       str(s.get("unit") or s.get("repo") or "")) if y
+                   )[:160],
+                   "url": str(s.get("url") or "")}
+                  for s in local if s.get("id")][:_AUDIT_ITEM_LIMIT]
         kind_cve = any(str(s.get("kind")) == "cve" for s in local)
         status = STATUS_CVE if kind_cve else STATUS_ISSUE
         rec = {
             "status": status, "matched_ids": ids,
+            "matched_items": _items,
             "sources": {"local_seed": {"ok": True, "total": len(local),
-                                       "ids": ids}},
+                                       "ids": ids, "items": _items}},
             "evidence_urls": [s.get("url") for s in local if s.get("url")],
             "checked_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             "coverage": {"local_seed": "checked", "online": "not_needed"},
@@ -930,7 +1016,9 @@ def dedup(slug: str, category: str, unit: str, *,
     if not allow_online:
         rec = {
             "status": STATUS_UNKNOWN, "matched_ids": [],
-            "sources": {"local_seed": {"ok": True, "total": 0, "ids": []}},
+            "matched_items": [],
+            "sources": {"local_seed": {"ok": True, "total": 0, "ids": [],
+                                       "items": []}},
             "evidence_urls": [],
             "checked_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             "coverage": {"local_seed": "checked", "online": "skipped"},
@@ -954,6 +1042,7 @@ def dedup(slug: str, category: str, unit: str, *,
 
     matched: list[str] = []
     evidence: list[str] = []
+    matched_items: list[dict] = []
     status = ""
     rec_reason = ""
     nvd_fallback = False
@@ -968,10 +1057,13 @@ def dedup(slug: str, category: str, unit: str, *,
             if hits:
                 cve_hit = circl_hit = True
                 matched += [x["id"] for x in hits]
+                matched_items += _audit_items(hits, cve_src.get("url", ""))
                 evidence.append(cve_src.get("url", ""))
         else:
             cve_hit = True
             matched += cve_src.get("ids") or []
+            matched_items += _audit_items(cve_src.get("items"),
+                                          cve_src.get("url", ""))
             evidence.append(cve_src.get("url", ""))
     gh_hits = [x for x in (ghsa.get("items") or [])
                if x.get("id") and _unit_in_text(unit, file, x.get("text", ""))]
@@ -991,10 +1083,12 @@ def dedup(slug: str, category: str, unit: str, *,
     elif gh_hits:
         status = STATUS_ISSUE
         matched += [x["id"] for x in gh_hits]
+        matched_items += _audit_items(gh_hits, ghsa.get("url", ""))
         evidence.append(ghsa.get("url", ""))
     elif issue_hits:
         status = STATUS_ISSUE
         matched += [x["id"] for x in issue_hits]
+        matched_items += _audit_items(issue_hits, issues.get("url", ""))
         evidence.append(issues.get("url", ""))
     elif ghsa.get("ok") and ghsa.get("total", 0) > 0:
         # M290：仓库级公告列表不能连坐——只有公告文本真的命中方法/文件名
@@ -1040,14 +1134,19 @@ def dedup(slug: str, category: str, unit: str, *,
         if _gadv_cve:
             status = STATUS_CVE
             matched += [x["id"] for x in _gadv_cve]
+            matched_items += _audit_items(_gadv_cve, global_adv.get("url", ""))
             evidence.append(global_adv.get("url", ""))
         elif _gadv_items:
             status = STATUS_ISSUE
             matched += [x["id"] for x in _gadv_items]
+            matched_items += _audit_items(_gadv_items,
+                                          global_adv.get("url", ""))
             evidence.append(global_adv.get("url", ""))
         elif _gissue_hit:
             status = STATUS_ISSUE
             matched += [x["id"] for x in _gissue_hits]
+            matched_items += _audit_items(_gissue_hits,
+                                          global_issues.get("url", ""))
             evidence.append(global_issues.get("url", ""))
         elif not (cve_src.get("ok") and issues.get("ok") and ghsa.get("ok")
                   and global_issues.get("ok") and global_adv.get("ok")):
@@ -1099,6 +1198,7 @@ def dedup(slug: str, category: str, unit: str, *,
 
     rec = {
         "status": status, "matched_ids": [x for x in matched if x],
+        "matched_items": matched_items[:_AUDIT_ITEM_LIMIT],
         "sources": sources,
         "evidence_urls": [x for x in evidence if x],
         "checked_at": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -1200,14 +1300,22 @@ def dedup_repo_level(slug: str, category: str, unit: str, *,
     if local:
         ids = [str(x.get("id") or "") for x in local if x.get("id")]
         urls = [str(x.get("url") or "") for x in local if x.get("url")]
+        items = [{"id": str(x.get("id") or ""),
+                  "title": " · ".join(y for y in (
+                      str(x.get("kind") or ""), str(x.get("category") or ""),
+                      str(x.get("unit") or x.get("repo") or "")) if y
+                  )[:160],
+                  "url": str(x.get("url") or "")}
+                 for x in local if x.get("id")][:_AUDIT_ITEM_LIMIT]
         is_cve = any(i.upper().startswith("CVE-") for i in ids)
         return _finish({
             "status": STATUS_CVE if is_cve else STATUS_ISSUE,
             "reason": f"REPO_LEVEL_{'CVE' if is_cve else 'GHSA'}: "
                       + ", ".join(ids[:3]),
             "matched_ids": ids[:5], "evidence_urls": urls[:5],
+            "matched_items": items,
             "sources": {"local_seed": {"ok": True, "total": len(local),
-                                       "ids": ids[:5]}},
+                                       "ids": ids[:5], "items": items}},
             "coverage": {"checked": ["local_seed"], "failed": [], "skipped": []},
         })
 
@@ -1229,28 +1337,33 @@ def dedup_repo_level(slug: str, category: str, unit: str, *,
     global_adv = query_github_global_advisories(slug, unit, file)
 
     sources = {
-        "local_seed": {"ok": True, "total": 0, "ids": []},
+        "local_seed": {"ok": True, "total": 0, "ids": [], "items": []},
         "circl": {"ok": bool(circl.get("ok")),
                   "total": int(circl.get("total") or 0),
                   "ids": list(circl.get("ids") or [])[:5],
+                  "items": _audit_items(circl.get("items"),
+                                        circl.get("url", "")),
                   "url": circl.get("url", ""),
                   "error": circl.get("error", "")},
         "repo_advisories": {"ok": bool(adv.get("ok")),
                             "total": int(adv.get("total") or 0),
                             "ids": list(adv.get("ids") or [])[:5],
+                            "items": _audit_items(adv.get("items"),
+                                                  adv.get("url", "")),
                             "url": adv.get("url", ""),
                             "error": adv.get("error", "")},
         "github_global_advisories": {
             "ok": bool(global_adv.get("ok")),
             "total": int(global_adv.get("total") or 0),
             "ids": list(global_adv.get("ids") or [])[:5],
+            "items": _audit_items(global_adv.get("items"),
+                                  global_adv.get("url", "")),
             "url": global_adv.get("url", ""),
             "error": global_adv.get("error", "")},
     }
     checked: list[str] = ["local_seed"]
     failed: list[str] = []
-    cve_hits: list[str] = []
-    ghsa_hits: list[str] = []
+    hints: list[dict] = []
     urls: list[str] = []
     for name, src in (("circl", circl), ("repo_advisories", adv),
                       ("github_global_advisories", global_adv)):
@@ -1262,23 +1375,27 @@ def dedup_repo_level(slug: str, category: str, unit: str, *,
             if not _unit_in_text(unit, file, str(x.get("text") or "")):
                 continue
             _id = str(x.get("id") or "")
-            if _id.upper().startswith("CVE-"):
-                cve_hits.append(_id)
-            elif _id.upper().startswith("GHSA-"):
-                ghsa_hits.append(_id)
+            if not _id:
+                continue
+            hints.append({"id": _id, "title": _item_title(x),
+                          "source": name,
+                          "url": str(x.get("url") or src.get("url") or "")})
             if src.get("url"):
                 urls.append(str(src.get("url")))
-    if cve_hits:
-        res = {"status": STATUS_CVE,
-               "reason": "REPO_LEVEL_CVE: " + ", ".join(cve_hits[:3]),
-               "matched_ids": cve_hits[:5], "evidence_urls": urls[:5]}
-    elif ghsa_hits:
-        res = {"status": STATUS_ISSUE,
-               "reason": "REPO_LEVEL_GHSA: " + ", ".join(ghsa_hits[:3]),
-               "matched_ids": ghsa_hits[:5], "evidence_urls": urls[:5]}
-    else:
-        res = {"status": STATUS_UNKNOWN, "reason": "REPO_LEVEL_NO_MATCH",
-               "matched_ids": [], "evidence_urls": []}
+    # M487.3：仓级查重只做注记，不污染 by_status。
+    # 旧实现把 CIRCL/repo_advisories/global_advisories 的"仓里有过某个 CVE"
+    # 直接写成 DUPLICATE_CVE —— 11-29 CordysCRM 47 条 B 板记录因此虚增。
+    # 现在仓级命中保持 UNKNOWN，命中项进 repo_cve_hints（ID + 标题）留证；
+    # 只有 local_seed 精确命中 unit 时才写 DUPLICATE_*（见上方分支）。
+    res = {
+        "status": STATUS_UNKNOWN,
+        "reason": ("REPO_LEVEL_HINT: " + ", ".join(h["id"] for h in hints[:3])
+                   if hints else "REPO_LEVEL_NO_MATCH"),
+        "matched_ids": [],
+        "matched_items": hints[:5],
+        "repo_cve_hints": hints[:_AUDIT_ITEM_LIMIT * 2],
+        "evidence_urls": urls[:5],
+    }
     res["sources"] = sources
     res["coverage"] = {"checked": checked, "failed": failed, "skipped": []}
     return _finish(res)

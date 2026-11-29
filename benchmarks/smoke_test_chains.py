@@ -1,4 +1,4 @@
-"""跨路由串接（taint_chain）与 xss/redir 规则的自检。
+﻿"""跨路由串接（taint_chain）与 xss/redir 规则的自检。
 
 不调模型，秒级跑完。覆盖三类容易回归的点：
 
@@ -11815,9 +11815,12 @@ check("M327：FileUtils.writeStringToFile 直接判 True",
 check("M327：created 不再被 create 子串误命中",
       _cd314._unit_in_text("SysGenController.create", "GenUtils.java",
                            'VulDB entry created'), False)
-check("M327：create 作为独立词仍命中",
+check("M487：create 作为泛化名不再被裸词命中（需类名限定）",
       _cd314._unit_in_text("SysGenController.create", "GenUtils.java",
-                           "function create"), True)
+                           "function create"), False)
+check("M487：create 带类名限定仍命中（防放宽）",
+      _cd314._unit_in_text("SysGenController.create", "GenUtils.java",
+                           "SysGenController#create"), True)
 check("M328：已执行断言数 >= 1860", COUNTS["n"] >= 1860, True)
 
 print("\n[311] M329：单段 @PathVariable 豁免 + 其他来源保真")
@@ -14516,10 +14519,12 @@ with _mock395.patch.object(_cd340, "REPO_LEVEL_CACHE", _M348_CACHE), \
                               side_effect=lambda *_a, **_k: dict(_M348_ADV)):
     _r348a = _cd340.dedup_repo_level("acme/repo", "pathtraver", "upload_document")
     _r348b = _cd340.dedup_repo_level("acme/repo", "pathtraver", "other_endpoint")
-check("M448：级公告命中 → DUPLICATE_ISSUE_OR_GHSA",
-      _r348a.get("status"), _cd340.STATUS_ISSUE)
-check("M448：级公告不匹配 → UNKNOWN",
-      _r348b.get("status"), _cd340.STATUS_UNKNOWN)
+check("M448/M487：级公告命中只做注记（UNKNOWN + repo_cve_hints）",
+      (_r348a.get("status"), bool(_r348a.get("repo_cve_hints"))),
+      (_cd340.STATUS_UNKNOWN, True))
+check("M448：级公告不匹配 → UNKNOWN 且无 hints",
+      (_r348b.get("status"), bool(_r348b.get("repo_cve_hints"))),
+      (_cd340.STATUS_UNKNOWN, False))
 
 _M348_PY = '''
 from fastapi import Depends
@@ -14580,9 +14585,12 @@ with _mock395.patch.object(_cd340, "REPO_LEVEL_CACHE", _M349_CACHE), \
             file="documents.py")
     _r349b = _cd340.dedup_repo_level(
         "acme/movo", "authz", "other_document", file="documents.py")
-check("M451：CIRCL 命中 → DUPLICATE_CVE 且 matched_ids 含 CVE",
-      (_r349.get("status"), "CVE-2026-108110" in (_r349.get("matched_ids") or [])),
-      (_cd340.STATUS_CVE, True))
+check("M451/M487：CIRCL 命中只做注记（UNKNOWN + hints 含 CVE）",
+      (_r349.get("status"),
+       "CVE-2026-108110" in [h.get("id") for h in
+                             (_r349.get("repo_cve_hints") or [])],
+       _r349.get("matched_ids")),
+      (_cd340.STATUS_UNKNOWN, True, []))
 check("M451：未命中方法保持 UNKNOWN 且 coverage 含 circl",
       (_r349b.get("status"), "circl" in (_r349b.get("coverage") or {}).get("checked", [])),
       (_cd340.STATUS_UNKNOWN, True))
@@ -14630,15 +14638,22 @@ _M350_REC = _dh316.noise_record(
     repo_dedup={
         "status": "DUPLICATE_CVE",
         "matched_ids": ["CVE-2026-111343"],
+        "repo_cve_hints": [{"id": "CVE-2026-111343",
+                            "title": "REPO_LEVEL_CVE hint",
+                            "source": "circl", "url": "https://cve.example"}],
+        "matched_items": [{"id": "CVE-2026-111343",
+                           "title": "REPO_LEVEL_CVE hint",
+                           "url": "https://cve.example"}],
         "evidence_urls": ["https://cve.circl.lu/cve/CVE-2026-111343"],
         "sources": {"circl": {"ok": True, "total": 1}},
         "checked_at": "2026-11-19 08:00:00",
         "reason": "REPO_LEVEL_CVE: CVE-2026-111343",
         "coverage": {"checked": ["circl"], "failed": [], "skipped": []},
     })
-check("M456：STATUS_CVE 同步进主状态与命中证据",
-      (_M350_REC.get("status"), _M350_REC.get("matched_ids")),
-      ("DUPLICATE_CVE", ["CVE-2026-111343"]))
+check("M456/M487：REPO_LEVEL CVE 只做注记，不改主状态/命中证据",
+      (_M350_REC.get("status"), _M350_REC.get("matched_ids"),
+       (_M350_REC.get("repo_cve_hints") or [{}])[0].get("id")),
+      ("UNKNOWN", [], "CVE-2026-111343"))
 check("M456：sources / checked_at 留证且 noise_code 保留",
       (bool(_M350_REC.get("sources")), bool(_M350_REC.get("checked_at")),
        _M350_REC.get("noise_code")),
@@ -14818,15 +14833,19 @@ _res467a = daily_hunt.run(
 check("M467：缺 slug 的候选入账而不是静默丢弃",
       _res467a["ledger"][0],
       {"slug": "(missing_slug)", "result": "SKIPPED", "reason": "missing_slug"})
-check("M467：candidates / processed 分口径",
+check("M467/M487：candidates 与 processed 现在必须相等（不漏账）",
       (_res467a["daily"]["candidates"], _res467a["daily"]["processed"]),
-      (3, 2))
+      (3, 3))
+check("M487：名额用尽时剩余候选入账 limit_reached",
+      [x for x in _res467a["ledger"] if x.get("reason") == "limit_reached"],
+      [{"slug": "acme/third", "result": "SKIPPED",
+        "reason": "limit_reached"}])
 _md467 = (_M467_OUT / "R.md").read_text(encoding="utf-8")
-check("M467：报告头同时亮出候选数与已处理数",
-      "候选仓：3（已处理 2）" in _md467, True)
+check("M487：入账补齐后候选数=已处理数（报告头用简洁写法）",
+      ("候选仓：3 ｜" in _md467 and "（已处理" not in _md467), True)
 _dj467 = json.loads((_M467_OUT / "R.json").read_text(encoding="utf-8"))
 check("M467：JSON 与报告头取同一份数",
-      (_dj467["daily"]["candidates"], _dj467["daily"]["processed"]), (3, 2))
+      (_dj467["daily"]["candidates"], _dj467["daily"]["processed"]), (3, 3))
 _res467b = daily_hunt.run(
     limit=1, state_path=_M467_OUT / "s2.json", report=_M467_OUT / "R2.md",
     json_path=_M467_OUT / "R2.json", packs_dir=_M467_OUT / "packs2",
@@ -15490,6 +15509,209 @@ check("M484：自定义 @Auth 不豁免 sqli（只对 authz 生效）",
                            "unit": "OrderController.delete",
                            "file": "OrderController.java"},
                           _M484_AUTH_REPO)["blocked"], False)
+
+print("\n[358] M487–M488：泛化方法名查重 / 仓级注记 / Java NIO·regex·sqli / 鉴权前缀 / 签名 URL")
+
+from core.agents import rule_detectors as _rd358                # noqa: E402
+
+# --- M487：泛化方法名不再被裸词连坐 ---
+check("M487：泛化方法名 query 的裸词不判命中",
+      cve_dedup._unit_in_text(
+          "AnalyticsController.query", "AnalyticsController.java",
+          "the query endpoint was fixed"), False)
+check("M487：泛化方法名带类名限定才判命中（防放宽）",
+      cve_dedup._unit_in_text(
+          "AnalyticsController.query", "AnalyticsController.java",
+          "vulnerable AnalyticsController.query handler"), True)
+_M487_SLUG = "acme/m487-smoke"
+_M487_CIRCL = {
+    "ok": True, "total": 1, "ids": ["CVE-2026-9001"],
+    "items": [{"id": "CVE-2026-9001",
+               "text": "AnalyticsController.query SQL injection"}],
+    "url": "https://cve.example/9001", "error": "",
+}
+with _mock395.patch.object(
+        cve_dedup, "_REPO_LEVEL_SRC",
+        {_M487_SLUG: {"circl": _M487_CIRCL,
+                      "adv": {"ok": True, "total": 0, "ids": [],
+                              "items": [], "url": "", "error": ""}}}), \
+     _mock395.patch.object(
+        cve_dedup, "query_github_global_advisories",
+        return_value={"ok": True, "total": 0, "ids": [], "items": [],
+                      "url": "", "error": ""}):
+    _M487_RES = cve_dedup.dedup_repo_level(
+        _M487_SLUG, "authz", "AnalyticsController.query",
+        file="AnalyticsController.java")
+check("M487：REPO_LEVEL 命中保持 UNKNOWN（不再虚增 DUPLICATE_CVE）",
+      _M487_RES.get("status"), "UNKNOWN")
+check("M487：REPO_LEVEL 命中写入 repo_cve_hints（含 ID 与标题）",
+      (_M487_RES.get("repo_cve_hints") or [{}])[0].get("id"),
+      "CVE-2026-9001")
+check("M487：sources 保留可审计 items（id/title/url）",
+      bool((_M487_RES.get("sources", {}).get("circl") or {}
+            ).get("items", [{}])[0].get("title")), True)
+_M487_REPO = Path(_ws_mkdtemp("smoke_m487_noise_"))
+_M487_REC = daily_hunt.noise_record(
+    _M487_REPO, _M487_SLUG,
+    {"category": "authz", "unit_name": "AnalyticsController.query",
+     "file": "AnalyticsController.java", "line": 1},
+    {"head_sha": "abc", "head_commit_date": "2026-11-29",
+     "head_age_days": 0.1},
+    180, {"code": "UNVERIFIED_WILD_AUTHZ", "reason": "test"},
+    repo_dedup=_M487_RES)
+check("M487：B 板记录不因 REPO_LEVEL 命中改 status（仍 UNKNOWN）",
+      _M487_REC.get("status"), "UNKNOWN")
+check("M487：B 板记录携带 repo_cve_hints",
+      len(_M487_REC.get("repo_cve_hints") or []), 1)
+
+# --- M488：Java NIO 规范化白名单 → pathtraver False ---
+_M488_NIO = '''@PostMapping("/load-directory")
+public ResponseEntity<Map<String, Object>> loadFromDirectory(
+        @RequestParam String path) {
+    Path target = Paths.get(path).toAbsolutePath().normalize();
+    Path root = Paths.get(importRoot).toAbsolutePath().normalize();
+    if (!target.startsWith(root)) {
+        throw new BusinessException("路径越界");
+    }
+    return service.loadFromDirectory(target.toString());
+}
+'''
+check("M488：normalize + startsWith 中止分支 → pathtraver False",
+      verdict("pathtraver", _M488_NIO), False)
+_M488_NIO_BAD = _M488_NIO.replace(
+    "    if (!target.startsWith(root)) {\n"
+    "        throw new BusinessException(\"路径越界\");\n"
+    "    }\n", "")
+check("M488：去掉前缀校验 → pathtraver 仍判 True（防放宽）",
+      verdict("pathtraver", _M488_NIO_BAD), True)
+
+# --- M488：Java regex_dos 常量/形参/密码比对 ---
+_M488_RX_CONST = '''public boolean check(String name) {
+    return name.matches(NAME_PATTERN);
+}
+private static final String NAME_PATTERN = "^[a-z]+$";
+'''
+check("M488：static final 常量作正则 → regex_dos False",
+      verdict("regex_dos", _M488_RX_CONST), False)
+_M488_RX_PARAM = '''public boolean check(String pattern, String value) {
+    return value.matches(pattern);
+}
+'''
+check("M488：入口形参作正则 → regex_dos True（防放宽）",
+      verdict("regex_dos", _M488_RX_PARAM), True)
+_M488_RX_PWD = '''@PostMapping("/change-password")
+public ResponseEntity<?> changePassword(@RequestBody ChangePasswordRequest request,
+        @AuthenticationPrincipal User currentUser) {
+    if (!passwordEncoder.matches(request.getOldPassword(), currentUser.getPassword())) {
+        throw new IllegalArgumentException("旧密码错误");
+    }
+    return ResponseEntity.ok().build();
+}
+'''
+check("M488：passwordEncoder.matches 不是正则 → regex_dos False",
+      verdict("regex_dos", _M488_RX_PWD), False)
+
+# --- M488：参数化 baseSql + 字面量 + setParameter → sqli False ---
+_M488_SQL = '''@RequestMapping("classification/load-data-items")
+public RespBody loadDataItems(@IdParam(name = "data_id") ID dataId,
+                              @IdParam(name = "parent") ID parentId) {
+    String baseSql = "select itemId,name from ClassificationData where dataId = ? and ";
+    Object[][] child = Application.createQuery(baseSql + "parent = ? order by code,name")
+            .setParameter(1, dataId)
+            .setParameter(2, parentId)
+            .array();
+    return RespBody.ok(child);
+}
+'''
+check("M488：常量前缀 + ? 占位符 + setParameter → sqli False",
+      verdict("sqli", _M488_SQL), False)
+check("M488：拼接变量（非纯字面量）不判参数化（防放宽）",
+      _rd358._sql_constant_prefix_param_query(
+          _M488_SQL.replace('baseSql + "parent = ? order by code,name"',
+                            "baseSql + parentId")), False)
+
+# --- M488：Pydantic model_fields_set 字段白名单 ---
+_M488_REFLECT = '''async def update(obj: dict, body: UpdateBody, field: str):
+    for field in body.model_fields_set:
+        if field in payload:
+            setattr(obj, field, getattr(body, field, None))
+    return getattr(body, field, None)
+'''
+check("M488：model_fields_set 字段白名单 → unsafe_reflection False",
+      verdict("unsafe_reflection", _M488_REFLECT), False)
+_M488_REFLECT_BAD = '''async def update(obj: dict, body: UpdateBody, field: str):
+    return getattr(body, field, None)
+'''
+check("M488：无字段白名单的属性反射 → True（防放宽）",
+      verdict("unsafe_reflection", _M488_REFLECT_BAD), True)
+
+# --- M488：Spring Security URL 前缀 ADMIN 守卫 ---
+_M488_SEC = '''@Configuration
+@EnableWebSecurity
+public class SecurityConfig {
+    @Bean
+    public SecurityFilterChain chain(HttpSecurity http) throws Exception {
+        http.authorizeHttpRequests(auth -> auth
+            .requestMatchers("/api/admin/**").hasRole("ADMIN")
+            .requestMatchers("/api/documents/**").hasRole("ADMIN")
+            .anyRequest().authenticated());
+        return http.build();
+    }
+}
+'''
+_M488_ADMIN_REPO = Path(_ws_mkdtemp("smoke_m488_admin_"))
+(_M488_ADMIN_REPO / "SecurityConfig.java").write_text(_M488_SEC, encoding="utf-8")
+(_M488_ADMIN_REPO / "AdminAuthController.java").write_text(
+    "package x;\n@RestController\n@RequestMapping(\"/api/admin/auth\")\n"
+    "public class AdminAuthController {\n"
+    "  @PostMapping(\"/change-password\")\n"
+    "  public Object change() { return null; }\n}\n", encoding="utf-8")
+check("M488：/api/admin/** hasRole(ADMIN) → authz AUTHZ_CLASS_OR_BASE_GUARD",
+      wild_noise.classify({"category": "authz",
+                           "unit": "AdminAuthController.change",
+                           "file": "AdminAuthController.java"},
+                          _M488_ADMIN_REPO)["code"],
+      "AUTHZ_CLASS_OR_BASE_GUARD")
+_M488_PUB_REPO = Path(_ws_mkdtemp("smoke_m488_pub_"))
+(_M488_PUB_REPO / "SecurityConfig.java").write_text(_M488_SEC, encoding="utf-8")
+(_M488_PUB_REPO / "PublicController.java").write_text(
+    "package x;\n@RestController\n@RequestMapping(\"/api/public\")\n"
+    "public class PublicController {\n"
+    "  @GetMapping(\"/info\")\n"
+    "  public Object info() { return null; }\n}\n", encoding="utf-8")
+check("M488：非 ADMIN 前缀不降噪（防放宽）",
+      wild_noise.classify({"category": "authz",
+                           "unit": "PublicController.info",
+                           "file": "PublicController.java"},
+                          _M488_PUB_REPO)["blocked"], False)
+
+# --- M488：云存储/CDN 签名 URL 跳转 → SERVER_BUILT_REDIRECT ---
+_M488_REDIR_REPO = Path(_ws_mkdtemp("smoke_m488_redir_"))
+(_M488_REDIR_REPO / "FileController.java").write_text(
+    "package x;\n@RestController\npublic class FileController {\n"
+    "  @GetMapping(\"/download\")\n"
+    "  public void download(String filepath, HttpServletResponse resp) throws IOException {\n"
+    "    String privateUrl = QiniuCloud.instance().makeUrl(filepath, 900);\n"
+    "    resp.sendRedirect(privateUrl);\n"
+    "  }\n}\n", encoding="utf-8")
+check("M488：QiniuCloud.makeUrl 签名 URL → SERVER_BUILT_REDIRECT",
+      wild_noise.classify({"category": "redir",
+                           "unit": "FileController.download",
+                           "file": "FileController.java"},
+                          _M488_REDIR_REPO)["code"],
+      "SERVER_BUILT_REDIRECT")
+_M488_REDIR_BAD = Path(_ws_mkdtemp("smoke_m488_redir_bad_"))
+(_M488_REDIR_BAD / "FileController.java").write_text(
+    "package x;\n@RestController\npublic class FileController {\n"
+    "  @GetMapping(\"/go\")\n"
+    "  public void go(String url, HttpServletResponse resp) throws IOException {\n"
+    "    resp.sendRedirect(url);\n"
+    "  }\n}\n", encoding="utf-8")
+check("M488：自由参数 sendRedirect 不降噪（防放宽）",
+      wild_noise.classify({"category": "redir",
+                           "unit": "FileController.go",
+                           "file": "FileController.java"},
+                          _M488_REDIR_BAD)["blocked"], False)
 
 check("M148：失败清单为空", len(FAILS), 0)
 

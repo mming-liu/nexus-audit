@@ -257,12 +257,15 @@ def noise_record(repo: Path, slug: str, rc: dict, head: dict,
             "status": repo_dedup.get("status", ""),
             "reason": repo_dedup.get("reason", ""),
         }
-        if repo_dedup.get("status") in (cve_dedup.STATUS_CVE,
-                                        cve_dedup.STATUS_ISSUE):
-            rec["status"] = repo_dedup["status"]
-            rec["matched_ids"] = list(repo_dedup.get("matched_ids") or [])
-            rec["evidence_urls"] = list(repo_dedup.get("evidence_urls") or [])
-            rec["reason"] = (f"{rec['reason']}（{repo_dedup.get('reason') or rec['status']}）")
+        # M487.3：B 板仓级查重只做注记，不污染 by_status。
+        # 旧实现把仓级 CIRCL/公告命中直接写成 DUPLICATE_CVE —— 11-29
+        # CordysCRM 47 条 B 记录因此虚增。仓级命中项只能进
+        # repo_cve_hints / matched_items 供人工核对，status 保持 UNKNOWN。
+        rec["repo_cve_hints"] = list(repo_dedup.get("repo_cve_hints") or [])
+        rec["matched_items"] = list(repo_dedup.get("matched_items") or [])
+        if repo_dedup.get("matched_ids"):
+            rec["repo_dedup"]["matched_ids"] = list(
+                repo_dedup.get("matched_ids") or [])[:5]
     if rec["head_sha"]:
         rec["permalink"] = upstream_sync.head_permalink(
             slug, rec["head_sha"], rec["file"], rec["line"])
@@ -644,8 +647,15 @@ def run(*, languages=("java", "python", "solidity"), days: int = 14,
     scanned_slots = 0
     cooldown_skipped = 0
 
-    for item in items:
+    for _idx, item in enumerate(items):
         if scanned_slots >= max(1, int(limit)):
+            # M487.4：名额用完时其余候选逐条入账 SKIPPED(limit_reached)。
+            # 旧实现直接 break，11-28「候选 8 / 已处理 7」差 1 即此分支：
+            # 账本与候选数对不上，事后无法判断那个仓是被限流还是被丢弃。
+            for _rest in items[_idx:]:
+                _rs = str(_rest.get("slug") or "").strip() or "(missing_slug)"
+                ledger.append({"slug": _rs, "result": "SKIPPED",
+                               "reason": "limit_reached"})
             break
         slug = str(item.get("slug") or "").strip()
         if not slug:

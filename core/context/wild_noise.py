@@ -244,6 +244,104 @@ _JAVA_ANN_DISABLED_RE = re.compile(
     r"required\s*=\s*false|ignore\s*=\s*true|skip\s*=\s*true|"
     r"value\s*=\s*false", re.I)
 _CUSTOM_ANN_EVIDENCE_MEMO: dict[tuple[str, str], bool] = {}
+# ---------------- M488：Spring Security URL 前缀 ADMIN 守卫 ----------------
+# 形态（MyProject-SDAgent SecurityConfig:75-77）：
+#     .requestMatchers("/api/admin/**").hasRole("ADMIN")
+#     .requestMatchers("/api/documents/**").hasRole("ADMIN")
+# 当前 Controller 的类级 @RequestMapping + 方法映射落在这个前缀下时，框架
+# 已在 URL 层做角色校验 —— authz 不是"裸入口"，管理员专属类目也不占 A 板。
+_JAVA_SEC_ADMIN_RULE_RE = re.compile(
+    r"requestMatchers\s*\(([^)]*)\)\s*\.\s*"
+    r"(?:hasRole|hasAnyRole|hasAuthority|hasAnyAuthority)\s*\(([^)]*)\)",
+    re.S)
+_JAVA_MAPPING_RE = re.compile(
+    r"@(?:RequestMapping|GetMapping|PostMapping|PutMapping|DeleteMapping|"
+    r"PatchMapping)\s*\(\s*(?:(?:value|path)\s*=\s*)?\{?\s*\"([^\"]*)\"")
+_ADMIN_PREFIX_MEMO: dict[str, list[str]] = {}
+
+
+def _repo_admin_url_prefixes(repo_root: Path | None) -> list[str]:
+    """仓内 SecurityConfig 里挂了 ADMIN 角色的 URL 前缀（M488）。"""
+    if repo_root is None:
+        return []
+    root = Path(repo_root)
+    key = str(root)
+    if key in _ADMIN_PREFIX_MEMO:
+        return _ADMIN_PREFIX_MEMO[key]
+    out: list[str] = []
+    scanned = 0
+    for p in root.rglob("*.java"):
+        if any(part in _SCAN_SKIP_DIRS for part in p.parts):
+            continue
+        scanned += 1
+        if scanned > 800:
+            break
+        try:
+            text = p.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if "requestMatchers" not in text:
+            continue
+        for m in _JAVA_SEC_ADMIN_RULE_RE.finditer(text):
+            if "ADMIN" not in m.group(2).upper():
+                continue
+            out.extend(re.findall(r"\"([^\"]+)\"", m.group(1)))
+    out = list(dict.fromkeys(x for x in out if x.startswith("/")))
+    _ADMIN_PREFIX_MEMO[key] = out
+    return out
+
+
+def _java_controller_full_path(src: str, unit: str) -> str:
+    """当前入口的完整路由（类级 @RequestMapping + 方法映射）。"""
+    lines = src.splitlines()
+    meth = str(unit or "").rsplit(".", 1)[-1].split("#")[0]
+    cls_path = ""
+    for i, ln in enumerate(lines):
+        if re.search(r"\b(?:public\s+)?(?:final\s+)?class\s+\w+", ln):
+            for j in range(i - 1, max(-1, i - 30), -1):
+                m = _JAVA_MAPPING_RE.search(lines[j])
+                if m:
+                    cls_path = m.group(1)
+                    break
+                s = lines[j].strip()
+                if s and not s.startswith(("@", "*", "/*", "//")):
+                    break
+            break
+    meth_path = ""
+    mi = -1
+    for i, ln in enumerate(lines):
+        if re.search(rf"\b{re.escape(meth)}\s*\(", ln):
+            mi = i
+            break
+    if mi >= 0:
+        for j in range(mi - 1, max(-1, mi - 30), -1):
+            m = _JAVA_MAPPING_RE.search(lines[j])
+            if m:
+                meth_path = m.group(1)
+                break
+            s = lines[j].strip()
+            if s.startswith("@") and "Mapping" in s:
+                break                      # 无路径的方法映射（@DeleteMapping）
+            if s and not s.startswith(("*", "/*", "//", "@")):
+                break
+    full = "/".join(x.strip("/") for x in (cls_path, meth_path) if x.strip())
+    return "/" + full.strip("/")
+
+
+def _java_security_admin_prefix(repo_root: Path | None, src: str,
+                                unit: str) -> bool:
+    """入口是否落在 SecurityConfig 的 ADMIN URL 前缀下（M488）。"""
+    prefixes = _repo_admin_url_prefixes(repo_root)
+    if not prefixes:
+        return False
+    full = _java_controller_full_path(src, unit)
+    for pre in prefixes:
+        base = pre.replace("/**", "").rstrip("/")
+        if base and (full == base or full.startswith(base + "/")):
+            return True
+    return False
+
+
 
 
 def _java_annotations_before(lines: list[str], idx: int) -> str:
@@ -600,6 +698,17 @@ _REDIR_CALL_RE = re.compile(r"sendRedirect\s*\(\s*([^;]{0,300}?)\s*\)\s*;", re.S
 _SERVER_URL_HELPER_RE = re.compile(
     r"(?i)\b(?:build\w*Url|\w*LoginUrl|\w*Oauth\w*Url|\w*Sso\w*Url|"
     r"getRedirectUrl)\b")
+# M488：服务端云存储/CDN 签名 URL 构造（七牛 QiniuCloud.makeUrl / 各家
+# presigned URL）。这类目标的 host 由服务端 SDK + 密钥决定，攻击者改不了。
+_SIGNED_URL_RE = re.compile(
+    r"(?:QiniuCloud|Qiniu|OssClient|Oss|CosClient|Cos|S3Client|S3)\s*"
+    r"(?:\.\s*\w+\s*\(\s*\))?\s*\.\s*makeUrl\s*\(|"
+    r"\b(?:generatePresignedUrl|getPresignedObjectUrl|createPresignedUrl|"
+    r"presignUrl|presignedUrl)\s*\(", re.I)
+# M488：`String.format("../filex/download/%s?attname=%s", …)` —— 相对内部
+# 路由，跳不出当前 origin，不是开放重定向。
+_INTERNAL_REL_FORMAT_RE = re.compile(
+    r"\bString\s*\.\s*format\s*\(\s*\"(?:\.{1,2}/|/)[^\"]*\"", re.I)
 _REFERER_HEADER_RE = re.compile(
     r"getHeader\s*\(\s*[\"']referer[\"']\s*\)|"
     r"headers?\s*\.\s*get\s*\(\s*[\"']referer", re.I)
@@ -766,6 +875,35 @@ def _redirect_from_referer(src: str, targets: list[str]) -> bool:
                 rf"\b{re.escape(t)}\s*=\s*[^;]{{0,240}}?"
                 rf"getHeader\s*\(\s*[\"']referer", src, re.I):
             return True
+    return False
+
+
+def _signed_or_internal_redirect(block: str, file_src: str) -> bool:
+    """M488：跳转目标是否由服务端签名 URL / 相对内部路由构造。
+
+    三种形态（rebuild 实测）：
+      1. 方法体内直接 `QiniuCloud.instance().makeUrl(...)` / presigned；
+      2. `sendRedirect(var)`，`var` 来自同文件 helper（`makePublicUrl(...)`），
+         且该 helper 里用了签名 URL 构造；
+      3. `String.format("../filex/download/%s…")` —— 相对内部路由。
+    host 由服务端决定（或根本没有 host），不构成开放重定向。
+    """
+    if not block:
+        return False
+    if _SIGNED_URL_RE.search(block) or _INTERNAL_REL_FORMAT_RE.search(block):
+        return True
+    if not _SIGNED_URL_RE.search(file_src or ""):
+        return False
+    for m in _REDIR_CALL_RE.finditer(block):
+        target = m.group(1).strip()
+        vm = re.fullmatch(r"([A-Za-z_]\w*)", target)
+        if not vm:
+            continue
+        var = vm.group(1)
+        for helper in re.findall(
+                rf"\b{re.escape(var)}\s*=\s*([A-Za-z_]\w*)\s*\(", block):
+            if re.search(rf"\b{re.escape(helper)}\s*\(", file_src):
+                return True
     return False
 
 
@@ -1279,6 +1417,26 @@ def classify(record: dict, repo_root: Path | None = None) -> dict:
                 "reason": ("当前类或继承基类挂有类级 @Permission/鉴权注解，"
                            "框架已在类层面鉴权")}
 
+    # M488：Spring Security URL 前缀 ADMIN 守卫。当前 Controller 的
+    # @RequestMapping + 方法映射落在 `requestMatchers("…").hasRole("ADMIN")`
+    # 的前缀下 → authz 不是裸入口、管理员专属类目不占 A 板。
+    _cat_m488 = str(record.get("category") or "")
+    if (file.endswith(".java") and repo_root is not None
+            and (_cat_m488 == "authz"
+                 or _cat_m488 in _ADMIN_ONLY_CATEGORIES)):
+        _sec_src = _read(repo_root, str(record.get("file") or ""))
+        if (_sec_src
+                and _java_security_admin_prefix(repo_root, _sec_src, unit)):
+            if _cat_m488 == "authz":
+                return {"blocked": True, "code": AUTHZ_CLASS_OR_BASE_GUARD,
+                        "reason": ("入口路由落在 SecurityConfig 的 "
+                                   "hasRole(\"ADMIN\") URL 前缀下，"
+                                   "框架已在 URL 层做角色校验")}
+            return {"blocked": True, "code": ADMIN_ONLY_ENDPOINT,
+                    "reason": ("入口路由落在 SecurityConfig 的 "
+                               "hasRole(\"ADMIN\") URL 前缀下，"
+                               "管理员专属的自伤/自配置面不占 A 板")}
+
     # M387：Webhook 验签挑战串回显（echostr / hub.challenge）。
     if record.get("category") == "xss":
         _xu = str(unit or "")
@@ -1334,6 +1492,13 @@ def classify(record: dict, repo_root: Path | None = None) -> dict:
                             "reason": ("跳转目标由服务端 URL 构造 helper 产出，"
                                        "实参为常量/布尔/非自由文本，"
                                        "外部域名不可控")}
+            # M488：签名 URL / CDN 直链 / 相对内部路由 —— 目标由服务端构造。
+            if _signed_or_internal_redirect(_block, _rsrc):
+                return {"blocked": True, "code": SERVER_BUILT_REDIRECT,
+                        "reason": ("跳转目标是服务端云存储/CDN 签名 URL"
+                                   "（QiniuCloud.makeUrl / presigned）或相对"
+                                   "内部路由（String.format(\"../…\")），"
+                                   "host 由服务端决定，不是开放重定向")}
 
     # M407：zip_slip 降噪 —— 入口没有上传入参，解压对象来自固定域名下载的
     # 组件包（引擎/资源自更新），压缩包内容不可由请求方控制。
