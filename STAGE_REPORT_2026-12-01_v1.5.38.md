@@ -161,6 +161,9 @@ restricted 仓仍保留在候选内（第 3），只是排在正常通道仓之�
   `has_published_ghsa` 保持 None（中性），不冒充 False。
 - `has_security_md` 的 False 只在 contents API 对两个标准路径都 404 时成立；
   本地回填看不到文件时保持 None（不排除 SECURITY.rst 等变体）。
+- **GHSA 探测只覆盖已公开 advisory**：未认证 API 看不到仓库的私有报告开关，
+  `has_published_ghsa=False` 只表示"没有已公开 GHSA"，不等于"没有私密
+  Advisory 通道"；有 SECURITY.md 时 signal 不受影响，两者都没有时可能低估。
 - 未改任何检测规则；未回写历史 `daily_hunt.json` / `wild_hunt.json`；未外发。
 
 ## 七、文件清单
