@@ -30,6 +30,10 @@ echo "pre-push: 冒烟通过 ✔"
 echo "pre-push: 争议登记核对 ..."
 "$PY" benchmarks/export_disputes.py --check
 
+# M496：资产索引必须与 cases.json 同源（漂移即红，防“文档写 8 单、JSON 7 单”）。
+echo "pre-push: 资产索引一致性 ..."
+"$PY" tools/build_case_portfolio.py --check
+
 # 第 5 靶场基线：只在仓库已克隆时跑。它锁的是"切片穿透 + authz 真值 +
 # sqli 方向护栏"，不调模型、秒级完成；基线漂移说明切片器动了却没同步。
 if [ -d reference_repos/newbee-mall-master ]; then

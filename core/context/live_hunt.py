@@ -111,6 +111,9 @@ def _base_record(repo: Path, slug: str, rc: dict, head: dict,
         "file": rel, "line": line,
         "routes": list(rc.get("routes") or []),
         "affected_routes": int(rc.get("affected_routes") or 1),
+        # M495：入口类型（http / mcp_tool）。历史 JSON 没有该字段时保持空串，
+        # 渲染层按 uncertain 处理 —— 不猜"HTTP API"。
+        "entry_kind": str(rc.get("entry_kind") or ""),
         "head_sha": head.get("head_sha", ""),
         "head_commit_date": head.get("head_commit_date", ""),
         "head_age_days": head.get("head_age_days", 999999.0),

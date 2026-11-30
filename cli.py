@@ -470,6 +470,10 @@ def _build_root_causes(p0: list[tuple]) -> list[dict]:
             "routes": [x.unit_name for x in us[:5]],
             "file": rep.file_path, "line": rep.start_line,
             "unit_name": rep.unit_name,
+            # M495：把 v1.5.36 的入口类型（http / mcp_tool）带到根因与
+            # 交单手册层，报告才能对 MCP Tool 生成"工具调用面"而不是
+            # "HTTP API"的错误静态描述。
+            "entry_kind": getattr(rep, "entry_kind", "") or "http",
         })
     return out
 
@@ -709,6 +713,9 @@ def cmd_scan_auto(args, repo: Path):
                 "representative": rc["unit_name"],
                 "file": rc["file"], "line": rc["line"],
                 "routes": rc["routes"],
+                # M495：入口类型透传到 summary-json，供 live-hunt/daily-hunt
+                # 生成静态定位描述（HTTP 路由 vs MCP Tool）。
+                "entry_kind": rc.get("entry_kind") or "http",
             } for rc in root_causes],
             "secret_files_flagged": len(secret_units),
             "funnel_filtered_out": n_filtered,

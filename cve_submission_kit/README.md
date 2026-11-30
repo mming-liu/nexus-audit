@@ -1,5 +1,12 @@
 # CVE 傻瓜式三步交单套件（2026-11-08）
 
+> **机器事实源（v1.5.37 / M496）**：[`cases.json`](cases.json) 收编 01–08 共 8 单，
+> 记录 channel / external_id / status / submitted_at / last_followup_at /
+> closed_with_credit 等字段；本 README 只做叙述，**编号与状态以 JSON 为准**。
+> 状态流转追加进 `benchmarks/results/finding_events.jsonl`（append-only），
+> 脱敏单页索引由 `python tools/build_case_portfolio.py` 生成
+> [docs/CASE_PORTFOLIO.md](../docs/CASE_PORTFOLIO.md)。
+
 按“傻瓜式三步交单手册”模板生成的 5 份 CVE 文档；第 1 单 ruoyi-vue-pro 已有 CAN-2026-2041058，不在本套件内。5 份均已通过 MITRE CVE form API 提交。
 
 | # | 单 | 文件 | Issue | CWE | CAN（2026-11-08） |

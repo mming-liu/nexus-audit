@@ -478,7 +478,7 @@ def _header(ledger: list[dict], scout: dict, *, days: int,
             languages: list[str], evicted: list[str], summary: dict,
             blocked: int, cooldown_days: int = 0,
             cooldown_skipped: int = 0, incomplete_dedup: int = 0,
-            candidates: int = 0) -> str:
+            candidates: int = 0, version_stats: dict | None = None) -> str:
     scanned = [x for x in ledger if x["result"] == "SCANNED"]
     skipped = [x for x in ledger if x["result"] == "SKIPPED"]
     failed = [x for x in ledger if x["result"] == "FAILED"]
@@ -505,6 +505,16 @@ def _header(ledger: list[dict], scout: dict, *, days: int,
         # 必须显式报数，否则"NVD 熔断"会让整轮静默变成空报告。
         f"- 证据不足未列：{incomplete_dedup} 条"
         f"（NVD 熔断 / 全网 Issue 限流，未宣称 FRESH，需人工复核）",
+    ]
+    # M495：A 板版本门禁的头部披露（只读回填的结果；不改 A/B 计数）。
+    if version_stats and version_stats.get("checked"):
+        _vline = (f"- 版本核验（A 板）：已确认 {version_stats.get('verified', 0)} / "
+                  f"待确认 {version_stats.get('unverified', 0)}")
+        if version_stats.get("unverified"):
+            _vline += ("（待确认项 playbook 顶部带 "
+                       "[BLOCKER: unverified_version]，禁止外发）")
+        lines.append(_vline)
+    lines += [
         f"- 冷却期免克隆：{cooldown_skipped} 个"
         + (f"（--cooldown-days {cooldown_days}：距上次扫描不足 "
            f"{cooldown_days} 天的仓直接 0 秒顺延）" if cooldown_days else "（已关闭）"),
@@ -797,6 +807,9 @@ def run(*, languages=("java", "python", "solidity"), days: int = 14,
     # 旧实现两者共用 started，报告时间戳比实际完成早 10 分钟（扫描 4 个仓
     # 的真实耗时），看起来像报告比数据旧。
     finished = _now()
+    # M495：汇总阶段对 A 板做一次只读版本回填（本地元数据/缓存 tag），
+    # 产出 version_verified；不改 status / by_status，不联网。
+    version_stats = live_hunt_report.backfill_version_evidence(records)
     summary = _counts(records)
     daily_meta = {
         "started_at": started, "generated_at": finished,
@@ -811,6 +824,10 @@ def run(*, languages=("java", "python", "solidity"), days: int = 14,
         "failed": sum(1 for x in ledger if x["result"] == "FAILED"),
         "new_roots": summary["total"], "board_a": summary["board_a"],
         "blocked": blocked, "evicted": evicted,
+        # M495：A 板版本门禁分账（只读回填；unverified 项禁止外发）。
+        "version_verified": version_stats["verified"],
+        "version_unverified": version_stats["unverified"],
+        "version_blocked": version_stats["blocked"][:20],
         "evict_skipped": evict_skipped,
         "incomplete_dedup": incomplete_dedup,
         "recent_90d_roots": sum(1 for r in records if r.get("recent_90d")),
@@ -852,7 +869,8 @@ def run(*, languages=("java", "python", "solidity"), days: int = 14,
                              blocked=blocked, cooldown_days=cooldown_days,
                              cooldown_skipped=cooldown_skipped,
                              incomplete_dedup=incomplete_dedup,
-                             candidates=len(items)),
+                             candidates=len(items),
+                             version_stats=version_stats),
         with_confidence=True, extra={"daily": daily_meta})
     try:
         shutil.copyfile(report, _snap_report)

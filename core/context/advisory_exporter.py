@@ -156,6 +156,17 @@ def export_advisories(root_causes: list[dict], repo: Path,
 {repro}
 ```
 
+## ⑥ AI Assistance Disclosure
+
+- **AI usage**: static candidate screening and draft writing only
+  (`ai_used_stage`: static_candidate_screening, draft_writing). No dynamic
+  validation is performed and no vulnerability verdict is issued by AI.
+- **Human verification**: the root cause and the impact statement must be
+  verified by a human before this draft is sent; this file is not legal proof.
+- **Responsibility**: the submitter owns the accuracy, the affected version
+  range, and the disclosure timing. AI participation is not an endorsement by
+  the vendor or by any CNA.
+
 ## References
 
 - CWE: https://cwe.mitre.org/data/definitions/{cwe.split("-")[-1]}.html

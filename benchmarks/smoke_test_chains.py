@@ -10233,7 +10233,7 @@ check("M270：实跑大盘总条数与 JSON 守恒",
 print("\n[264] M270：SUBMISSION_PLAYBOOK 零占位符")
 from core.context.live_hunt_report import render_playbook as _pb264  # noqa: E402
 _pb264 = _pb264(_fix263[0])
-check("M270：模板版本号", "playbook-1.1" in _pb264, True)
+check("M270：模板版本号", "playbook-1.2" in _pb264, True)
 check("M270：CVE.org 六字段齐全",
       all(x in _pb264 for x in ("| Vendor |", "| Product |",
                                 "| Version affected |",
@@ -10246,7 +10246,7 @@ check("M270：CVE Services 逐框指引齐全（Step 3B）",
                                 "| Purl |", "| Default status |",
                                 "单 CNA 红线")), True)
 check("M270：CVE Services Description 生成",
-      "affected by a" in _pb264 and "reachable" in _pb264, True)
+      "affected by a" in _pb264 and "Reachability status" in _pb264, True)
 check("M270：版本证据诚实回退",
       "unknown, pending maintainer confirmation" in _pb264, True)
 check("M270：无 TODO/尖括号占位符",
@@ -15972,6 +15972,214 @@ _M493_COUNTS = _json359.loads(
     _M493_REPORT.split("<!-- live_hunt_counts: ", 1)[1].split(" -->", 1)[0])
 check("M493：live_hunt_counts BOARD_A/BOARD_B 未因雷达改变",
       (_M493_COUNTS["BOARD_A"], _M493_COUNTS["BOARD_B"]), (1, 13))
+
+# --- [360] M495–M497：可达性/版本门禁/AI 披露 + 资产库/事件表 + 价值分档 ---
+print("\n[360] M495–M497：可达性口径 / 版本阻断 / AI 披露 / 资产库 / 价值分档")
+import json as _json360                                        # noqa: E402
+from core.context import live_hunt as _lh360                   # noqa: E402
+from core.context import live_hunt_report as _lhr360           # noqa: E402
+from tools import build_case_portfolio as _bcp360              # noqa: E402
+from tools import finding_events as _fe360                     # noqa: E402
+
+_M495_SHA = "b" * 40
+
+
+def _m495_rec(**over) -> dict:
+    rec = {
+        "repo": "acme", "slug": "acme/app", "category": "sqli",
+        "unit": "Ctl.run", "file": "src/Ctl.java", "line": 12,
+        "head_sha": _M495_SHA, "head_commit_date": "2026-11-20",
+        "head_age_days": 10.0, "max_head_age_days": 180, "stale": False,
+        "status": "ZERO_RECORD_FRESH", "matched_ids": [], "evidence_urls": [],
+        "permalink": (f"https://github.com/acme/app/blob/{_M495_SHA}"
+                      "/src/Ctl.java#L12"),
+        "triage": "", "coverage": {"checked": ["nvd"], "failed": [],
+                                   "skipped": []},
+    }
+    rec.update(over)
+    return rec
+
+
+_M495_HTTP = _m495_rec(entry_kind="http")
+_M495_MCP = _m495_rec(entry_kind="mcp_tool", unit="QueryRecords.execute")
+_PB_HTTP = _lhr360.render_playbook(_M495_HTTP)
+_PB_MCP = _lhr360.render_playbook(_M495_MCP)
+check("M495：playbook 绝不含 documented API surface",
+      ("documented API surface" in _PB_HTTP
+       or "documented API surface" in _PB_MCP), False)
+check("M495：http 入口写成 HTTP route handler",
+      "the HTTP route handler" in _PB_HTTP, True)
+check("M495：mcp_tool 写成 MCP tool invocation surface（不写成 HTTP API）",
+      ("MCP tool invocation surface" in _PB_MCP
+       and "the HTTP route handler" not in _PB_MCP), True)
+check("M495：http 入口不被误写成 MCP tool",
+      "MCP tool invocation surface" in _PB_HTTP, False)
+check("M495：entry_kind 归一化（http_route → http）",
+      _lhr360.entry_kind(_m495_rec(entry_kind="http_route")), "http")
+check("M495：version_evidence 缺失必出 [BLOCKER: unverified_version]",
+      "[BLOCKER: unverified_version" in _PB_HTTP, True)
+check("M495：BLOCKER 位于 playbook 顶部（第 3 行前）",
+      "[BLOCKER: unverified_version" in "\n".join(_PB_HTTP.splitlines()[:3]),
+      True)
+_PB_VERIFIED = _lhr360.render_playbook(
+    _m495_rec(version_evidence="through v1.0.0", latest_release_tag="v1.0.0"))
+check("M495：已确认版本不再输出 BLOCKER",
+      "[BLOCKER: unverified_version" in _PB_VERIFIED, False)
+check("M495：playbook 含固定第 ⑥ 段 AI Assistance Disclosure",
+      ("## ⑥ AI Assistance Disclosure" in _PB_HTTP
+       and "静态候选筛选" in _PB_HTTP), True)
+check("M495：ai_used_stage 默认记录（静态筛选 + 文案起草）",
+      "static_candidate_screening, draft_writing" in _PB_HTTP, True)
+check("M495：ai_used_stage 可显式覆盖",
+      "manual_review" in _lhr360.render_playbook(
+          _m495_rec(ai_used_stage="manual_review")), True)
+check("M495：三态可达性（显式 verified 不被降级）",
+      _lhr360.reachability(_m495_rec(reachability_status="verified"))["status"],
+      "verified")
+check("M495：支持历史 http 语义的 reachability 别名值",
+      _lhr360.reachability(_m495_rec(reachability_status="static_route_only"))
+      ["status"], "static_route_only")
+# 旧版 JSON 缺字段：渲染层必须兜底（不抛异常），且计数不变。
+try:
+    _M495_LEGACY = _json360.loads(
+        (ROOT / "benchmarks" / "results" / "daily_hunt.json")
+        .read_text(encoding="utf-8"))
+    _M495_LEGACY_OK = True
+except (OSError, ValueError):
+    _M495_LEGACY = {"records": [], "summary": {}}
+    _M495_LEGACY_OK = False
+if _M495_LEGACY_OK:
+    _M495_LEGACY_MD = _lhr360.render_report(_M495_LEGACY["records"])
+    _M495_LEGACY_COUNTS = _json360.loads(
+        _M495_LEGACY_MD.split("<!-- live_hunt_counts: ", 1)[1]
+        .split(" -->", 1)[0])
+    check("M495：旧版 JSON 渲染不报错且 A/B 计数不变",
+          (_M495_LEGACY_COUNTS["BOARD_A"], _M495_LEGACY_COUNTS["BOARD_B"]),
+          (_M495_LEGACY["summary"]["board_a"],
+           _M495_LEGACY["summary"]["board_b"]))
+    check("M495：旧版 JSON 的 A 板 playbook 可渲染（缺字段兜底）",
+          bool(_lhr360.render_playbook(_M495_LEGACY["records"][0])), True)
+else:
+    check("M495：旧版 JSON 缺失时跳过兼容断言", True, True)
+# 版本元数据回填：affected_code_at_tag=true 才算 verified。
+_M495_META = Path(_ws_mkdtemp("smoke_m495_meta_")) / "release_tags.json"
+_M495_META.write_text(_json360.dumps({"repos": {"acme/app": {
+    "latest_release_tag": "v2.3.4", "affected_code_at_tag": True}}},
+    ensure_ascii=False), encoding="utf-8")
+_M495_BF = _m495_rec()
+_M495_BF_STATS = _lhr360.backfill_version_evidence(
+    [_M495_BF], metadata_path=_M495_META)
+check("M495：元数据回填 through <tag> 且 version_verified=true",
+      (_M495_BF.get("version_evidence"), _M495_BF.get("version_verified"),
+       _M495_BF_STATS["verified"]), ("through v2.3.4", True, 1))
+_M495_BF2 = _m495_rec()
+_M495_META2 = Path(_ws_mkdtemp("smoke_m495_meta2_")) / "release_tags.json"
+_M495_META2.write_text(_json360.dumps({"repos": {"acme/app": {
+    "latest_release_tag": "v2.3.4", "affected_code_at_tag": False}}},
+    ensure_ascii=False), encoding="utf-8")
+_M495_BF_STATS2 = _lhr360.backfill_version_evidence(
+    [_M495_BF2], metadata_path=_M495_META2, probe_cache=False)
+check("M495：tag 存在但代码不在 tag 内 → version_verified=false",
+      (_M495_BF2.get("version_verified"), _M495_BF_STATS2["unverified"]),
+      (False, 1))
+
+# --- M496：cases.json 单一事实源 + finding_events 追加读写 ---
+_M496_DATA = _bcp360.load_cases()
+_M496_CASES = _M496_DATA["cases"]
+check("M496：cases.json 收编 8 单", len(_M496_CASES), 8)
+check("M496：case_id 无重复",
+      len({c["case_id"] for c in _M496_CASES}), len(_M496_CASES))
+check("M496：字段完整（10 个必需字段）",
+      all(all(f in c for f in _bcp360.REQUIRED_FIELDS)
+          for c in _M496_CASES), True)
+check("M496：channel 均在 ghsa/mitre/issue/archived_only",
+      sorted({c["channel"] for c in _M496_CASES}),
+      ["archived_only", "ghsa", "issue", "mitre"])
+check("M496：closed_with_credit 均为 bool",
+      all(isinstance(c["closed_with_credit"], bool)
+          for c in _M496_CASES), True)
+check("M496：kit_path 全部存在",
+      all((ROOT / c["kit_path"]).is_file() for c in _M496_CASES), True)
+_M496_PORTFOLIO = _bcp360.render(_M496_DATA)
+check("M496：资产索引对外编号已脱敏（CAN 原文不出现）",
+      "CAN-2026-2042689" in _M496_PORTFOLIO, False)
+check("M496：资产索引对外编号已脱敏（GHSA 原文不出现）",
+      "GHSA-368h-5897-269p" in _M496_PORTFOLIO, False)
+check("M496：资产索引保留掩码编号与 8 单计数",
+      ("CAN-••••-2689" in _M496_PORTFOLIO
+       and "建档单数 | **8**" in _M496_PORTFOLIO), True)
+_M496_EVENTS = Path(_ws_mkdtemp("smoke_m496_events_")) / "finding_events.jsonl"
+_fe360.append_event("acme/app|sqli|Ctl.run", "new", "pending_review",
+                    actor="agent", note="first", ts="2026-11-30T10:00:00+08:00",
+                    path=_M496_EVENTS)
+_M496_BEFORE = _M496_EVENTS.read_text(encoding="utf-8")
+_fe360.append_event("acme/app|sqli|Ctl.run", "pending_review", "archived",
+                    actor="human", note="second", ts="2026-12-01T10:00:00+08:00",
+                    path=_M496_EVENTS)
+_M496_AFTER = _M496_EVENTS.read_text(encoding="utf-8")
+_M496_ROWS = _fe360.read_events(_M496_EVENTS)
+check("M496：事件表追加两行且顺序保留",
+      [r["to_status"] for r in _M496_ROWS], ["pending_review", "archived"])
+check("M496：事件表是追加写（旧内容一字不改）",
+      _M496_AFTER.startswith(_M496_BEFORE), True)
+check("M496：事件行字段齐全",
+      all(set(_fe360.FIELDS) <= set(r) for r in _M496_ROWS), True)
+check("M496：事件流可按 finding_key 读取并取最后状态",
+      _fe360.last_status("acme/app|sqli|Ctl.run", _M496_EVENTS), "archived")
+try:
+    _fe360.append_event("k", "a", "b", actor="robot", path=_M496_EVENTS)
+    _M496_BAD_ACTOR = False
+except ValueError:
+    _M496_BAD_ACTOR = True
+check("M496：非法 actor 被拒（门禁不放行）", _M496_BAD_ACTOR, True)
+
+# --- M497：A 板 5 维价值分档（不改 A/B 计数与雷达） ---
+_M497_SQLI = _m495_rec(category="sqli", has_security_md=True, unit="Ctl.run")
+_M497_CMDI = _m495_rec(category="cmdi", has_security_md=True, unit="Ctl.exec")
+_M497_HASH = _m495_rec(category="hash", unit="Ctl.digest")
+_M497_SECRET = _m495_rec(category="hardcoded_secret", unit="Ctl.secret")
+check("M497：sqli + SECURITY.md 判 A1",
+      _lhr360.value_tier(_M497_SQLI), "A1")
+check("M497：cmdi + SECURITY.md 判 A1",
+      _lhr360.value_tier(_M497_CMDI), "A1")
+check("M497：sqli 无披露信号 → A2（排队补核验）",
+      _lhr360.value_tier(_m495_rec(category="sqli")), "A2")
+check("M497：hash 沉至 A3", _lhr360.value_tier(_M497_HASH), "A3")
+check("M497：hardcoded_secret 沉至 A3",
+      _lhr360.value_tier(_M497_SECRET), "A3")
+_M497_ASSESS = _lhr360.value_assessment(_M497_SQLI)
+check("M497：bounty 权重为 0（不做赏金估算）",
+      _lhr360.VALUE_WEIGHTS["bounty"], 0.0)
+check("M497：不使用 dependents 维度",
+      "dependents" in _M497_ASSESS, False)
+check("M497：五维评分齐全",
+      all(k in _M497_ASSESS for k in
+          ("impact", "exploit", "signal", "evidence_cost", "dup_risk")), True)
+_M497_REPORT = _lhr360.render_report(
+    [_M497_SQLI, _M497_HASH, _m495_rec(category="xss", unit="Ctl.xss",
+                                       status="DUPLICATE_CVE")])
+_M497_COUNTS = _json360.loads(
+    _M497_REPORT.split("<!-- live_hunt_counts: ", 1)[1]
+    .split(" -->", 1)[0])
+check("M497：分档不改变 A/B 计数",
+      (_M497_COUNTS["BOARD_A"], _M497_COUNTS["BOARD_B"]), (2, 1))
+check("M497：A 表新增 tier 列", "| 根因 | tier |" in _M497_REPORT, True)
+_M497_A_SECTION = _M497_REPORT.split("## 板块 A", 1)[1].split("## 板块 B", 1)[0]
+_M497_A_LINES = [ln for ln in _M497_A_SECTION.splitlines()
+                 if ln.startswith("| ") and "acme" in ln]
+check("M497：A 板按 A1 → A3 排序",
+      [ln.split("|")[5].strip().strip("*") for ln in _M497_A_LINES],
+      ["A1", "A3"])
+_M497_RADAR_RECS = [_m495_rec(repo="b-repo", unit="C.delete",
+                              noise_code="UNVERIFIED_WILD_AUTHZ",
+                              status="UNKNOWN"),
+                    _m495_rec(repo="b-repo", unit="C.upload",
+                              noise_code="UNVERIFIED_WILD_AUTHZ",
+                              status="UNKNOWN")]
+_M497_RADAR_TEXT = "\n".join(_lhr360._render_radar(_M497_RADAR_RECS))
+check("M497：M493 雷达段落逐字不变（含在报告中）",
+      _M497_RADAR_TEXT in _lhr360.render_report(
+          [_M497_SQLI, _M497_HASH] + _M497_RADAR_RECS), True)
 
 check("M148：失败清单为空", len(FAILS), 0)
 

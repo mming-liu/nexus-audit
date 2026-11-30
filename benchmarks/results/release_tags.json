@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "checked_at": "2026-11-30",
+  "_notes": [
+    "M495：A 板版本证据的只读元数据缓存（不联网、不写目标仓）。",
+    "latest_release_tag：仓库最近一次正式 release 的 tag（无 release 为空串）。",
+    "affected_code_at_tag：只读核验过的**静态存在性**——该 tag 的目标文件里仍有对应符号；不代表动态可达或漏洞成立。",
+    "source：取证方式（URL/命令），可复核；检查日期见 checked_at。",
+    "回填逻辑见 core/context/live_hunt_report.py: backfill_version_evidence()。"
+  ],
+  "repos": {
+    "brekkylab/backlot": {
+      "latest_release_tag": "v0.1.1",
+      "released_at": "2026-11-09T04:26:52Z",
+      "affected_code_at_tag": true,
+      "checked_at": "2026-11-30",
+      "source": "read-only: GET api.github.com/repos/brekkylab/backlot/releases/latest (tag_name=v0.1.1); GET raw.githubusercontent.com/brekkylab/backlot/v0.1.1/backlot/routers/atlassian.py -> 'async def jira_server_info' at L415",
+      "note": "静态存在性核验通过；line 415（tag）vs 434（HEAD），未做动态复现。"
+    },
+    "yijiejiang/kaogong-school": {
+      "latest_release_tag": "",
+      "released_at": "",
+      "affected_code_at_tag": false,
+      "checked_at": "2026-11-30",
+      "source": "read-only: GET api.github.com/repos/yijiejiang/kaogong-school/releases/latest -> HTTP 404 (no published release)",
+      "note": "无正式 release tag，无法确认受影响正式版；A 板保留待人工复核。"
+    },
+    "siam1026/siam-cloud": {
+      "latest_release_tag": "",
+      "released_at": "",
+      "affected_code_at_tag": false,
+      "checked_at": "2026-11-30",
+      "source": "read-only: GET api.github.com/repos/siam1026/siam-cloud/releases/latest -> HTTP 404 (no published release)",
+      "note": "无正式 release tag，无法确认受影响正式版；A 板保留待人工复核。"
+    }
+  }
+}

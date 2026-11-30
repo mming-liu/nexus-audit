@@ -20,10 +20,38 @@ from core.context.cve_dedup import (STATUS_CVE, STATUS_FRESH, STATUS_ISSUE,
                                     STATUS_PATCHED, STATUS_STALE,
                                     STATUS_UNKNOWN)
 
-TEMPLATE_VERSION = "playbook-1.1"
+TEMPLATE_VERSION = "playbook-1.2"
 CVE_FORM = "https://www.cve.org/ReportRequest/ReportRequestForNonCNAs"
 A, B = "A", "B"
 FENCE = chr(96) * 3
+
+# ---------------- M495：可达性口径（只读、可审计） ----------------
+#
+# v1.5.36 的 playbook 在 CVE Services Description 里硬编码了一句
+# "The affected entry point is reachable through the product's documented
+# API surface." —— 工具只做了静态定位，从未发过一次真实请求，这句话是
+# **无证据的断言**，且对所有 entry_kind（HTTP 路由 / MCP Tool）一视同仁。
+# M495 起改为结构化三态 + 按 entry_kind 生成静态定位描述：
+#   · verified          —— 有受控本地复现证据（只有显式记录才成立）
+#   · static_route_only —— 只有静态代码位置（HTTP 路由 / MCP 工具面）
+#   · uncertain         —— 入口面无法分类，连"静态入口"都不敢断言
+# 非 verified 时**禁止**任何动态可达性断言。
+REACH_VERIFIED = "verified"
+REACH_STATIC = "static_route_only"
+REACH_UNCERTAIN = "uncertain"
+REACH_STATUSES = (REACH_VERIFIED, REACH_STATIC, REACH_UNCERTAIN)
+# v1.5.36 的 entry_kind 取值为 "http" / "mcp_tool"；M495 接受
+# "http_route" 等别名，统一归一化后再渲染，避免把 MCP 工具写成 HTTP API。
+_ENTRY_KIND_HTTP = frozenset({"http", "http_route", "route", "servlet",
+                              "controller", "web"})
+_ENTRY_KIND_MCP = frozenset({"mcp_tool", "mcp", "tool", "ai_tool"})
+
+AI_DISCLOSURE_HEADING = "AI Assistance Disclosure"
+# 固定第 ⑥ 段：AI 只做静态候选筛选与文案起草，根因/影响必须人工核验。
+_DEFAULT_AI_STAGE = "static_candidate_screening, draft_writing"
+UNKNOWN_VERSION = "unknown, pending maintainer confirmation"
+VERSION_BLOCKER = ("[BLOCKER: unverified_version — 未确认受影响正式版 tag，"
+                   "禁止外发]")
 
 
 def _meta(cat: str) -> dict:
@@ -40,9 +68,207 @@ def _issue_url(slug: str) -> str:
     return f"https://github.com/{slug}/issues/new"
 
 
+def _raw_version_evidence(rec: dict) -> str:
+    """记录里的原始版本证据（不做 unknown 兜底，供 version_verified 判定）。"""
+    return str(rec.get("version_evidence") or "").strip()
+
+
 def _version_evidence(rec: dict) -> str:
-    v = str(rec.get("version_evidence") or "").strip()
-    return v if v else "unknown, pending maintainer confirmation"
+    v = _raw_version_evidence(rec)
+    return v if v else UNKNOWN_VERSION
+
+
+def is_unknown_version(value: str) -> bool:
+    """版本证据是否仍是"未确认"口径（含历史 JSON 的兜底串）。"""
+    text = str(value or "").strip().lower()
+    return (not text) or text.startswith("unknown") or "pending maintainer" in text
+
+
+def version_verified(rec: dict) -> bool:
+    """M495：版本门禁的唯一判据（只读）。
+
+    显式 `version_verified` 优先（False 也尊重，便于人工把闸门重新关上）；
+    否则"有非 unknown 的 version_evidence"即视为已确认。历史 JSON 没有该
+    字段、version_evidence 为空 → False，渲染层据此输出 [BLOCKER]。
+    """
+    if rec.get("version_verified") is True:
+        return True
+    if rec.get("version_verified") is False:
+        return False
+    return not is_unknown_version(_raw_version_evidence(rec))
+
+
+def entry_kind(rec: dict) -> str:
+    """归一化入口类型：'http' / 'mcp_tool' / ''（未知）。
+
+    只认 `entry_kind` 字段 —— 不能用 `kind`，那里存的是根因类型
+    （endpoint / global-config / file-level），语义完全不同。
+    """
+    raw = str(rec.get("entry_kind") or "").strip().lower()
+    if raw in _ENTRY_KIND_MCP or raw.startswith("mcp"):
+        return "mcp_tool"
+    if raw in _ENTRY_KIND_HTTP:
+        return "http"
+    return ""
+
+
+def reachability(rec: dict) -> dict:
+    """M495：结构化可达性三态（只读推导，不写回 records）。
+
+    优先级：显式 `reachability_status` > 受控复现证据（runtime_verified /
+    poc_verified，且必须显式为 True）> 有入口面则 static_route_only >
+    无法分类则 uncertain。**任何推断都不会升级成 verified**：只做静态
+    定位的工具没有资格宣称动态可达。
+    """
+    raw = str(rec.get("reachability_status") or "").strip().lower()
+    if raw in REACH_STATUSES:
+        status = raw
+    elif (rec.get("runtime_verified") is True
+          or rec.get("poc_verified") is True):
+        status = REACH_VERIFIED
+    elif entry_kind(rec):
+        status = REACH_STATIC
+    else:
+        status = REACH_UNCERTAIN
+    return {"status": status, "entry_kind": entry_kind(rec)}
+
+
+def reachability_sentence(rec: dict) -> str:
+    """按 entry_kind 生成英文静态定位描述（非 verified 禁止动态可达断言）。
+
+    禁止出现 "documented API surface" —— 这是 M495 要彻底删除的虚假断言。
+    """
+    info = reachability(rec)
+    kind = info["entry_kind"]
+    unit = rec.get("unit") or "the affected entry"
+    loc = f"{rec.get('file', '')}:{rec.get('line', 0)}"
+    if kind == "mcp_tool":
+        surface = (f"the MCP tool invocation surface (`{unit}`), which is "
+                   f"exposed as a tool handler rather than an HTTP route")
+        where = "an MCP tool surface"
+    elif kind == "http":
+        surface = f"the HTTP route handler (`{unit}`)"
+        where = "an HTTP route"
+    else:
+        surface = f"the entry surface (`{unit}`)"
+        where = "an unclassified entry surface"
+    if info["status"] == REACH_VERIFIED:
+        return (f"Reachability status: verified in a controlled local "
+                f"reproduction. The affected code is located at {loc} "
+                f"({surface}).")
+    if info["status"] == REACH_UNCERTAIN:
+        return (f"Reachability status: uncertain. The affected code is "
+                f"statically located at {loc} ({surface}), but {where} could "
+                f"not be classified, so no dynamic reachability is asserted.")
+    return (f"Reachability status: static entry only. The affected code is "
+            f"statically located at {loc} ({surface}); no dynamic request or "
+            f"tool invocation was executed, so dynamic reachability is not "
+            f"asserted.")
+
+
+# ---------------- M495：A 板版本证据只读回填 ----------------
+#
+# A 板只证明"静态根因 + 四源查重 0 命中"，**不证明**受影响正式版 tag。
+# 汇总阶段只做只读取证：
+#   ① 记录自带 version_evidence / latest_release_tag（人工或上游回填）
+#   ② benchmarks/results/release_tags.json 元数据缓存（含 affected_code_at_tag）
+#   ③ .cache/upstream 克隆里若已有 tag refs，用 `git tag --contains HEAD`
+# 三条都拿不到 → version_verified=False，渲染层输出 [BLOCKER]，A 板保留
+# 供人工复核。**绝不联网、绝不改 status / by_status。**
+ROOT = Path(__file__).resolve().parents[2]
+RELEASE_TAG_METADATA = ROOT / "benchmarks" / "results" / "release_tags.json"
+
+
+def _load_release_metadata(path: Path | str | None = None) -> dict:
+    p = Path(path) if path else RELEASE_TAG_METADATA
+    if not p.is_file():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    repos = data.get("repos") if isinstance(data, dict) else None
+    return repos if isinstance(repos, dict) else {}
+
+
+def _cached_tag_for(rec: dict, cache_root: Path | str | None = None) -> str:
+    """只读：缓存克隆里包含当前 HEAD 的最新 tag（没有就返回空串）。"""
+    slug = str(rec.get("slug") or "").strip()
+    head = str(rec.get("head_sha") or "").strip()
+    if not slug or not head:
+        return ""
+    try:
+        from core.context import upstream_sync
+    except Exception:                                         # noqa: BLE001
+        return ""
+    root = Path(cache_root) if cache_root else upstream_sync.CACHE_ROOT
+    repo = root / upstream_sync.safe_dirname(slug)
+    if not (repo / ".git").is_dir():
+        return ""
+    rc, out = upstream_sync._git(
+        ["tag", "--contains", head, "--sort=-v:refname"], cwd=repo, timeout=20)
+    if rc != 0:
+        return ""
+    for line in out.splitlines():
+        tag = line.strip()
+        if tag and not tag.startswith(("fatal:", "warning:", "error:")):
+            return tag
+    return ""
+
+
+def backfill_version_evidence(records: list[dict], *,
+                              metadata_path: Path | str | None = None,
+                              cache_root: Path | str | None = None,
+                              only_board_a: bool = True,
+                              probe_cache: bool = True) -> dict:
+    """M495：对 A 板候选只读回填版本证据，返回汇总（不改计数）。"""
+    meta = _load_release_metadata(metadata_path)
+    stats = {"checked": 0, "verified": 0, "unverified": 0,
+             "blocked": [], "by_source": {}}
+    for r in records:
+        if not isinstance(r, dict):
+            continue
+        if only_board_a and _board(r) != A:
+            continue
+        stats["checked"] += 1
+        slug = str(r.get("slug") or "")
+        entry = meta.get(slug) or {}
+        explicit_block = r.get("version_verified") is False
+        tag = str(r.get("latest_release_tag") or "").strip()
+        source = "record" if tag else ""
+        verified = version_verified(r)
+        if verified:
+            source = source or "record"
+        if not verified and not explicit_block:
+            if not tag:
+                tag = str(entry.get("latest_release_tag") or "").strip()
+                if tag:
+                    source = "metadata_cache"
+            # 元数据必须同时证明"受影响代码在该 tag 内"，否则只是 tag 存在。
+            if tag and entry.get("affected_code_at_tag") is True:
+                if is_unknown_version(_raw_version_evidence(r)):
+                    r["version_evidence"] = f"through {tag}"
+                verified = True
+                source = source or "metadata_cache"
+            elif not tag and probe_cache:
+                tag = _cached_tag_for(r, cache_root)
+                if tag:
+                    r["version_evidence"] = f"through {tag}"
+                    verified = True
+                    source = "cache_git_tags"
+        if tag:
+            r["latest_release_tag"] = tag
+        r["version_verified"] = bool(verified)
+        if verified:
+            r["version_source"] = source or "record"
+            stats["verified"] += 1
+            stats["by_source"][r["version_source"]] = (
+                stats["by_source"].get(r["version_source"], 0) + 1)
+        else:
+            r["version_source"] = "unknown"
+            stats["unverified"] += 1
+            stats["blocked"].append(slug or str(r.get("repo") or ""))
+    return stats
 
 
 def _age_days(rec: dict) -> float:
@@ -105,14 +331,166 @@ def scout_cache_line(cache_hits: int = 0, backfilled: int = 0,
             f"限流回填 {filled} 仓")
 
 
+def _ai_used_stage(rec: dict) -> str:
+    """M495：记录 AI 参与阶段（字符串或列表），缺省写固定两段。"""
+    raw = rec.get("ai_used_stage")
+    if isinstance(raw, (list, tuple)):
+        parts = [str(x).strip() for x in raw if str(x).strip()]
+        return ", ".join(parts) if parts else _DEFAULT_AI_STAGE
+    text = str(raw or "").strip()
+    return text or _DEFAULT_AI_STAGE
+
+
+# ---------------- M497：A 板 S3 价值分档（只读视图） ----------------
+# 目标：A 板条目按"值不值得投入人时"分三档，**不改 A/B 计数、不改雷达**。
+# 五个只读维度（0–100，越高越值得投入）：
+#   · impact        类目危级 + 默认配置（default_config / requires_config）
+#   · exploit       利用前置条件（未授权、非 /admin、置信度）
+#   · signal        披露信号（SECURITY.md / 私密 Advisory 通道）
+#   · evidence_cost 核实成本代理（路由数、triage 结论、补丁自检）
+#   · dup_risk      查重覆盖缺口（matched_ids / checked_at）
+# `bounty` 权重显式置 0（本仓不做赏金估算）；`dependents` 一律不使用
+# （没有可信依赖数据，拿 star 数之类代替就是编造）。
+VALUE_WEIGHTS = {"impact": 0.35, "exploit": 0.25, "signal": 0.15,
+                 "evidence_cost": 0.15, "dup_risk": 0.10, "bounty": 0.0}
+# A1 可进入的"高危类目"：RCE / 注入 / 鉴权绕过 / 路径穿越等。
+A1_CATEGORIES = frozenset({
+    "cmdi", "deserial", "ssti", "jndi_injection", "spel",
+    "unrestricted_upload", "arbitrary_file_delete",
+    "sqli", "xxe", "pathtraver", "zip_slip", "ldapi",
+})
+# A3：低署名价值类目 —— 只存档，不投入人时。
+A3_CATEGORIES = frozenset({
+    "hash", "hardcoded_secret", "weakrand", "securecookie", "cors", "csrf",
+})
+_CATEGORY_IMPACT = {
+    "cmdi": 95, "deserial": 95, "ssti": 95, "jndi_injection": 95, "spel": 95,
+    "unrestricted_upload": 92, "arbitrary_file_delete": 92,
+    "sqli": 90, "xxe": 88, "pathtraver": 85, "zip_slip": 85,
+    "ssrf": 80, "authz": 78, "ldapi": 74, "xpathi": 70,
+    "xss": 55, "redir": 45, "log_injection": 40,
+    "crypto": 45, "hash": 20, "hardcoded_secret": 18,
+    "weakrand": 30, "securecookie": 30, "cors": 25, "csrf": 25,
+}
+TIER_ORDER = {"A1": 0, "A2": 1, "A3": 2}
+
+
+def _clamp(value: float) -> int:
+    return int(max(0, min(100, round(value))))
+
+
+def _impact(rec: dict) -> int:
+    score = _CATEGORY_IMPACT.get(str(rec.get("category") or "").lower(), 50)
+    if rec.get("default_config") is True:
+        score += 6
+    if rec.get("requires_config") is True:
+        score -= 15
+    return _clamp(score)
+
+
+def _exploit(rec: dict) -> int:
+    score = 65.0
+    if rec.get("requires_auth") is False:
+        score += 12
+    elif rec.get("requires_auth") is True:
+        score -= 22
+    if rec.get("default_config") is True:
+        score += 8
+    routes = " ".join(str(x).lower() for x in (rec.get("routes") or []))
+    if "/admin" in routes:
+        score -= 15
+    if str(rec.get("confidence") or "").upper() == "HIGH":
+        score += 8
+    if str(rec.get("triage") or "") == "LIKELY_FP_GUARDED":
+        score -= 30
+    return _clamp(score)
+
+
+def _signal(rec: dict) -> int:
+    """披露信号：有 SECURITY.md / 私密 Advisory 通道 → 高信号。
+
+    缺字段表示"本轮没查过"，只能给中性 50；显式 False 才是"确无通道"。
+    """
+    sec = rec.get("has_security_md")
+    priv = rec.get("private_advisory")
+    if sec is True or priv is True:
+        return 100 if (sec is True and priv is True) else 90
+    if sec is False or priv is False:
+        return 30
+    return 50
+
+
+def _evidence_cost(rec: dict) -> int:
+    """核实成本代理：路由越少、补丁自检通过、triage 已判 → 越便宜。"""
+    score = 70.0
+    try:
+        routes = max(1, int(rec.get("affected_routes") or 1))
+    except (TypeError, ValueError):
+        routes = 1
+    score -= min(30, (routes - 1) * 6)
+    if str(rec.get("triage") or "") in ("LIKELY_FP_GUARDED", "NEEDS_HUMAN"):
+        score -= 15
+    if rec.get("patch_verified"):
+        score += 15
+    return _clamp(score)
+
+
+def _dup_risk(rec: dict) -> int:
+    """查重覆盖缺口：分数越高 = 越干净（撞车风险越低）。"""
+    if rec.get("matched_ids"):
+        return 10
+    coverage = rec.get("coverage") or {}
+    checked = coverage.get("checked") if isinstance(coverage, dict) else None
+    if rec.get("status") == STATUS_FRESH and checked:
+        return 85
+    if rec.get("checked_at"):
+        return 60
+    if rec.get("status") == STATUS_FRESH:
+        return 55
+    return 40
+
+
+def value_assessment(rec: dict) -> dict:
+    """M497：五维只读价值评分 + value_tier（纯函数，无副作用）。"""
+    impact = _impact(rec)
+    exploit = _exploit(rec)
+    signal = _signal(rec)
+    evidence = _evidence_cost(rec)
+    dup = _dup_risk(rec)
+    dims = {"impact": impact, "exploit": exploit, "signal": signal,
+            "evidence_cost": evidence, "dup_risk": dup, "bounty": 0}
+    total_w = sum(w for k, w in VALUE_WEIGHTS.items() if k != "bounty")
+    score = sum(dims[k] * w for k, w in VALUE_WEIGHTS.items()
+                if k != "bounty") / total_w
+    return {**dims, "score": _clamp(score), "value_tier": _tier(rec, signal)}
+
+
+def _tier(rec: dict, signal: int | None = None) -> str:
+    cat = str(rec.get("category") or "").strip().lower()
+    if cat in A3_CATEGORIES:
+        return "A3"
+    sig = _signal(rec) if signal is None else signal
+    high_value = cat in A1_CATEGORIES or (
+        cat == "authz" and str(rec.get("confidence") or "").upper() == "HIGH")
+    if high_value and sig >= 80:
+        return "A1"
+    return "A2"
+
+
+def value_tier(rec: dict) -> str:
+    """M497：A1（优先投入）/ A2（排队）/ A3（仅存档）。"""
+    return _tier(rec)
+
+
 def _row_a(i: int, r: dict, with_confidence: bool = False) -> str:
     playbook = r.get("playbook") or ""
     link = (f"[{Path(playbook).name}]({playbook})" if playbook else "—")
     age = r.get("head_age_days", "")
     date = r.get("head_commit_date", "")
+    tier = value_tier(r)
     conf = f" {r.get('confidence') or '—'} |" if with_confidence else ""
     return (f"| {i} | {r.get('repo', '')} | {r.get('category', '')} | "
-            f"{r.get('unit', '')} |{conf} {date} ({age}d) | "
+            f"{r.get('unit', '')} | **{tier}** |{conf} {date} ({age}d) | "
             f"{r.get('head_sha', '')[:12]} | "
             f"[{r.get('file', '')}:{r.get('line', 0)}]({r.get('permalink', '')}) | "
             f"[Advisory]({_advisory_url(r.get('slug', ''))}) · "
@@ -228,6 +606,9 @@ def render_report(records: list[dict], generated_at: str | None = None,
                                           r.get("unit", "")))
     a = [r for r in rows if _board(r) == A]
     b = [r for r in rows if _board(r) == B]
+    # M497：A 板只按价值档位稳定排序（A1→A2→A3），档内保持既有
+    # repo/category/unit 顺序；B 板与计数完全不动。
+    a = sorted(a, key=lambda r: TIER_ORDER.get(value_tier(r), 9))
     counts = {k: sum(1 for r in rows if r.get("status") == k) for k in
               (STATUS_FRESH, STATUS_CVE, STATUS_ISSUE, STATUS_PATCHED,
                STATUS_STALE, STATUS_UNKNOWN)}
@@ -259,16 +640,16 @@ def render_report(records: list[dict], generated_at: str | None = None,
     ]
     if header_extra:
         lines += [header_extra.rstrip(), ""]
-    head_cells = ("| # | 仓库 | 类目 | 根因 | 置信度 | HEAD 提交日期 | HEAD | 源码行 | "
-                  "提单入口 | 本地手册 |" if with_confidence else
-                  "| # | 仓库 | 类目 | 根因 | HEAD 提交日期 | HEAD | 源码行 | "
+    head_cells = ("| # | 仓库 | 类目 | 根因 | tier | 置信度 | HEAD 提交日期 | HEAD | "
+                  "源码行 | 提单入口 | 本地手册 |" if with_confidence else
+                  "| # | 仓库 | 类目 | 根因 | tier | HEAD 提交日期 | HEAD | 源码行 | "
                   "提单入口 | 本地手册 |")
-    sep = ("|---|---|---|---|---|---|---|---|---|---|" if with_confidence else
-           "|---|---|---|---|---|---|---|---|---|")
+    sep = ("|---|---|---|---|---|---|---|---|---|---|---|" if with_confidence else
+           "|---|---|---|---|---|---|---|---|---|---|")
     lines += ["## 板块 A｜🟢 可直接交单的 ZERO_RECORD_FRESH", "", head_cells, sep]
     lines += [_row_a(i, r, with_confidence) for i, r in enumerate(a, 1)]
     if not a:
-        cells = " — |" * (10 if with_confidence else 9)
+        cells = " — |" * (11 if with_confidence else 10)
         lines.append("|" + cells)
     lines += ["", "## 板块 B｜🔴 自动拦截 / 不可交单", "",
               "| # | 仓库 | 类目 | 根因 | 状态 | 命中证据 | 拦截原因 | 官方链接 |",
@@ -322,8 +703,8 @@ def _cve_services_description(r: dict) -> str:
         f"(https://github.com/{r.get('slug', '')}) at commit "
         f"{r.get('head_sha', '')} is affected by a {display} vulnerability "
         f"({cwe}) in {r.get('unit', '')} of {r.get('file', '')} "
-        f"(line {r.get('line', 0)}). The affected entry point is reachable "
-        f"through the product's documented API surface. {fix_sentence}")
+        f"(line {r.get('line', 0)}). {reachability_sentence(r)} "
+        f"{fix_sentence}")
 
 
 def render_playbook(r: dict) -> str:
@@ -331,6 +712,10 @@ def render_playbook(r: dict) -> str:
     slug = r.get("slug", "")
     owner, _, product = slug.partition("/")
     version = _version_evidence(r)
+    v_ok = version_verified(r)
+    v_tag = str(r.get("latest_release_tag") or "").strip()
+    reach = reachability(r)
+    ai_stage = _ai_used_stage(r)
     cwe = meta["cwe"] or "CWE-000"
     display = meta["display"]
     title = (f"[{r.get('category', '').upper()}] "
@@ -341,12 +726,27 @@ def render_playbook(r: dict) -> str:
     patch_line = ("see fix.patch ([Auto-Fix Verified])"
                   if r.get("patch_verified")
                   else "manual patch required (no verified patch in this pack)")
+    blocker = "" if v_ok else f"\n> {VERSION_BLOCKER}\n"
+    version_line = (
+        f"> 版本核验：已确认（latest_release_tag：{v_tag or version}）"
+        if v_ok else
+        f"> 版本核验：**未确认**（current: {version}）→ 禁止外发，"
+        f"先按 Step 0 核对正式版 tag")
     return f"""# 傻瓜式三步交单手册（{r.get('repo', '')} / {r.get('category', '')}）
-
+{blocker}
 > 模板版本：{TEMPLATE_VERSION} ｜ 事实源：live_hunt.json
 > 本文**不是**漏洞成立的法律证明；提交前请人工复核版本影响面与可达性。
 > 状态：{r.get('status', '')} ｜ HEAD：{r.get('head_sha', '')}
 > HEAD 提交日期：{r.get('head_commit_date', '')}（{r.get('head_age_days', '')} 天前）
+{version_line}
+> 可达性：`{reach['status']}` ｜ entry_kind：`{reach['entry_kind'] or 'unknown'}`
+
+## Step 0：发之前先过版本门禁
+
+- [ ] 受影响正式版 tag 已确认（当前：{v_tag or '—'}）；未确认时本文顶部
+      会打印版本阻断横幅（`unverified_version`），**不得外发**。
+- [ ] 版本证据不是 `{UNKNOWN_VERSION}`。A 板只代表"静态根因 + 四源查重
+      0 命中"，不代表维护者已确认版本区间。
 
 ## Step 1：点哪个网址
 
@@ -373,6 +773,8 @@ def render_playbook(r: dict) -> str:
 Repository: https://github.com/{slug}
 Affected file: {r.get('file', '')}:{r.get('line', 0)}
 Entry point: {r.get('unit', '')}
+Entry kind: {reach['entry_kind'] or 'unknown'}
+Reachability: {reach['status']}
 HEAD permalink: {r.get('permalink', '')}
 Affected routes: {r.get('affected_routes', 1)}
 CWE: {cwe}
@@ -440,6 +842,10 @@ Fix: {patch_line}
 3. **修复状态句**：写 "unfixed as of <branch> (<date>)"——用真实分支名
    与日期，已核实 HEAD 未修复才可写。
 
+> 可达性句**不要**改写成"默认配置可远程触发"之类：本包只做了静态定位，
+> 除非 `reachability_status=verified` 并附复现记录，否则只能照抄
+> Step 2 的 `Reachability: {reach['status']}`。
+
 ### 表单问题区固定答法
 
 | 问题 | 答法 |
@@ -462,12 +868,24 @@ Fix: {patch_line}
   自动发号），**不要再投 MITRE**；普通公开 issue 不冲突。
 - 审核期间 CAN 号与漏洞细节不得在任何渠道对外披露。
 
+## ⑥ {AI_DISCLOSURE_HEADING}
+
+> 固定披露段（模板 {TEMPLATE_VERSION}）：结论口径不得删改，可整体外发。
+
+- **AI 使用范围**：AI 仅用于**静态候选筛选**与**文案起草**
+  （`ai_used_stage`：{ai_stage}）；不做动态验证，不签发漏洞结论。
+- **人工核验**：根因（root cause）与影响（impact）均经人工核验后定稿；
+  未经核验的推断已在本手册中用 `reachability_status` 与版本核验行显式标注。
+- **责任归属**：提交内容的准确性、受影响版本区间与披露时机由提交人负责；
+  AI 参与不构成厂商或 CNA 的结论背书。
+
 ## 提交前检查
 
 - [ ] HEAD 仍是 {r.get('head_sha', '')}（若已变化，重新跑 live-hunt）
 - [ ] fix.patch 能在目标仓 git apply --check 通过
 - [ ] 版本影响面已由维护者/README/tag 确认；否则保留 {version}
 - [ ] 不在公开 issue 里贴未修复细节，先走私密 Advisory
+- [ ] 已阅读并保留第 ⑥ 段 AI Assistance Disclosure
 """
 
 
@@ -487,6 +905,9 @@ def write_outputs(records: list[dict], report_path: Path,
     json_path.parent.mkdir(parents=True, exist_ok=True)
     packs_dir.mkdir(parents=True, exist_ok=True)
     a = [r for r in records if _board(r) == A]
+    # M495：汇总阶段先做一次只读版本回填（本地元数据 / 缓存 tag），
+    # 再写 playbook —— 门禁结果只落在 A 板记录与 summary，不动计数。
+    version_stats = backfill_version_evidence(records)
     legacy = (Path(__file__).resolve().parents[2] / "benchmarks" /
               "results" / "first_blood_packs")
     for r in a:
@@ -498,6 +919,9 @@ def write_outputs(records: list[dict], report_path: Path,
         src_pack = legacy / safe
         r["patch_verified"] = bool((src_pack / "fix.patch").is_file() and
                                    (src_pack / "fix.patch").stat().st_size > 0)
+        # M497：只读价值档位（不参与 A/B 分板）。
+        r["value_tier"] = value_tier(r)
+        r["value_score"] = value_assessment(r)["score"]
         if r["patch_verified"]:
             for name in ("fix.patch", "ADVISORY.md"):
                 if (src_pack / name).is_file():
@@ -527,6 +951,8 @@ def write_outputs(records: list[dict], report_path: Path,
         "summary": {
             "total": len(records), "board_a": len(a),
             "board_b": len(records) - len(a),
+            "version_verified": version_stats["verified"],
+            "version_unverified": version_stats["unverified"],
             "by_status": {k: sum(1 for r in records
                                  if r.get("status") == k) for k in
                           (STATUS_FRESH, STATUS_CVE, STATUS_ISSUE,
@@ -534,6 +960,12 @@ def write_outputs(records: list[dict], report_path: Path,
         },
         "records": records,
     }
+    if isinstance(extra, dict):
+        daily = extra.get("daily")
+        if isinstance(daily, dict):
+            daily["version_verified"] = version_stats["verified"]
+            daily["version_unverified"] = version_stats["unverified"]
+            daily["version_blocked"] = version_stats["blocked"][:20]
     if extra:
         payload.update(extra)
     json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2),

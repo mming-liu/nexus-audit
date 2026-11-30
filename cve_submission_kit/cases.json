@@ -1,0 +1,114 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-11-30",
+  "_field_notes": {
+    "case_id": "稳定主键，与套件文件同名前缀（01_metasfresh … 08_youlai_boot）",
+    "slug": "owner/repo（GitHub）",
+    "cwe": "主 CWE；复合场景用 / 分隔（只描述类目，不代表已评级）",
+    "channel": "ghsa | mitre | issue | archived_only（对外披露渠道）",
+    "external_id": "CAN / GHSA / Issue 号；archived_only 为空串。CAN ≠ CVE",
+    "status": "pending_review | pending_triage | archived（生命周期阶段，不含跟进动作）",
+    "submitted_at": "YYYY-MM-DD（对外提交日；未外发为空串）",
+    "last_followup_at": "YYYY-MM-DD，最近一次跟进/只读复查日；外发明细见 finding_events.jsonl",
+    "closed_with_credit": "是否已关闭且获得公开致谢（credits）；未确认一律 false",
+    "kit_path": "交单包路径（仓库相对，正斜杠）"
+  },
+  "cases": [
+    {
+      "case_id": "01_metasfresh",
+      "slug": "metasfresh/metasfresh",
+      "cwe": "CWE-89",
+      "channel": "mitre",
+      "external_id": "CAN-2026-2042689",
+      "status": "pending_review",
+      "submitted_at": "2026-11-08",
+      "last_followup_at": "2026-11-24",
+      "closed_with_credit": false,
+      "kit_path": "cve_submission_kit/01_metasfresh.md"
+    },
+    {
+      "case_id": "02_x_springboot",
+      "slug": "yzcheng90/x-springboot",
+      "cwe": "CWE-22/CWE-73",
+      "channel": "mitre",
+      "external_id": "CAN-2026-2042693",
+      "status": "pending_review",
+      "submitted_at": "2026-11-08",
+      "last_followup_at": "2026-11-24",
+      "closed_with_credit": false,
+      "kit_path": "cve_submission_kit/02_x_springboot.md"
+    },
+    {
+      "case_id": "03_workflow",
+      "slug": "risesoft-y9/WorkFlow-Engine",
+      "cwe": "CWE-89",
+      "channel": "mitre",
+      "external_id": "CAN-2026-2042690",
+      "status": "pending_review",
+      "submitted_at": "2026-11-08",
+      "last_followup_at": "2026-11-24",
+      "closed_with_credit": false,
+      "kit_path": "cve_submission_kit/03_workflow.md"
+    },
+    {
+      "case_id": "04_network",
+      "slug": "risesoft-y9/Network-Drive",
+      "cwe": "CWE-22",
+      "channel": "mitre",
+      "external_id": "CAN-2026-2042691",
+      "status": "pending_review",
+      "submitted_at": "2026-11-08",
+      "last_followup_at": "2026-11-24",
+      "closed_with_credit": false,
+      "kit_path": "cve_submission_kit/04_network.md"
+    },
+    {
+      "case_id": "05_eladmin",
+      "slug": "elunez/eladmin",
+      "cwe": "CWE-862",
+      "channel": "mitre",
+      "external_id": "CAN-2026-2042692",
+      "status": "pending_review",
+      "submitted_at": "2026-11-08",
+      "last_followup_at": "2026-11-24",
+      "closed_with_credit": false,
+      "kit_path": "cve_submission_kit/05_eladmin.md"
+    },
+    {
+      "case_id": "06_android_agent",
+      "slug": "ghost-in-the-droid/android-agent",
+      "cwe": "CWE-862/CWE-22",
+      "channel": "ghsa",
+      "external_id": "GHSA-368h-5897-269p",
+      "status": "pending_triage",
+      "submitted_at": "2026-11-17",
+      "last_followup_at": "2026-11-27",
+      "closed_with_credit": false,
+      "kit_path": "cve_submission_kit/06_android_agent.md"
+    },
+    {
+      "case_id": "07_dify_for_dsl",
+      "slug": "wwwzhouhui/dify-for-dsl",
+      "cwe": "CWE-918",
+      "channel": "issue",
+      "external_id": "#23",
+      "status": "pending_review",
+      "submitted_at": "2026-11-17",
+      "last_followup_at": "2026-11-24",
+      "closed_with_credit": false,
+      "kit_path": "cve_submission_kit/07_dify_for_dsl.md"
+    },
+    {
+      "case_id": "08_youlai_boot",
+      "slug": "youlaitech/youlai-boot",
+      "cwe": "CWE-862",
+      "channel": "archived_only",
+      "external_id": "",
+      "status": "archived",
+      "submitted_at": "",
+      "last_followup_at": "2026-11-27",
+      "closed_with_credit": false,
+      "kit_path": "cve_submission_kit/08_youlai_boot.md"
+    }
+  ]
+}
