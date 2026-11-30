@@ -408,15 +408,19 @@ def _exploit(rec: dict) -> int:
 
 
 def _signal(rec: dict) -> int:
-    """披露信号：有 SECURITY.md / 私密 Advisory 通道 → 高信号。
+    """披露信号：SECURITY.md / 历史 GHSA / 私密 Advisory 通道 → 高信号。
 
-    缺字段表示"本轮没查过"，只能给中性 50；显式 False 才是"确无通道"。
+    M501：`has_published_ghsa` 与 `has_security_md` 都视为"有闭环通道"；
+    显式 False 才是"确无通道"，缺字段表示本轮没查过 → 中性 50。
     """
     sec = rec.get("has_security_md")
+    ghsa = rec.get("has_published_ghsa")
     priv = rec.get("private_advisory")
-    if sec is True or priv is True:
-        return 100 if (sec is True and priv is True) else 90
-    if sec is False or priv is False:
+    if sec is True or ghsa is True or priv is True:
+        if (sec is True and ghsa is True):
+            return 100
+        return 92
+    if sec is False or ghsa is False or priv is False:
         return 30
     return 50
 
@@ -473,9 +477,11 @@ def _tier(rec: dict, signal: int | None = None) -> str:
     sig = _signal(rec) if signal is None else signal
     high_value = cat in A1_CATEGORIES or (
         cat == "authz" and str(rec.get("confidence") or "").upper() == "HIGH")
-    if high_value and sig >= 80:
-        return "A1"
-    return "A2"
+    tier = "A1" if (high_value and sig >= 80) else "A2"
+    # M501：项目明确限制 AI 报告 → 只降一档，不剔除（人工可按 Playbook 提示复核）。
+    if str(rec.get("ai_policy") or "").strip().lower() == "restricted":
+        tier = {"A1": "A2", "A2": "A3"}.get(tier, tier)
+    return tier
 
 
 def value_tier(rec: dict) -> str:
@@ -717,6 +723,12 @@ def render_playbook(r: dict) -> str:
     v_tag = str(r.get("latest_release_tag") or "").strip()
     reach = reachability(r)
     ai_stage = _ai_used_stage(r)
+    ai_policy = str(r.get("ai_policy") or "unknown").strip().lower()
+    ai_policy_note = ""
+    if ai_policy == "restricted":
+        ai_policy_note = (
+            "> [AI_POLICY: restricted — 该项目对 AI 报告有严格披露与复现要求，"
+            "禁止未经 PoC 复现外发]\n")
     cwe = meta["cwe"] or "CWE-000"
     display = meta["display"]
     title = (f"[{r.get('category', '').upper()}] "
@@ -746,6 +758,7 @@ def render_playbook(r: dict) -> str:
 > HEAD 提交日期：{r.get('head_commit_date', '')}（{r.get('head_age_days', '')} 天前）
 {version_line}
 > 可达性：`{reach['status']}` ｜ entry_kind：`{reach['entry_kind'] or 'unknown'}`
+> AI 政策：`{ai_policy}`
 
 ## Step 0：发之前先过版本门禁
 
@@ -876,7 +889,7 @@ Fix: {patch_line}
 
 ## ⑥ {AI_DISCLOSURE_HEADING}
 
-> 固定披露段（模板 {TEMPLATE_VERSION}）：结论口径不得删改，可整体外发。
+{ai_policy_note}> 固定披露段（模板 {TEMPLATE_VERSION}）：结论口径不得删改，可整体外发。
 
 - **AI 使用范围**：AI 仅用于**静态候选筛选**与**文案起草**
   （`ai_used_stage`：{ai_stage}）；不做动态验证，不签发漏洞结论。
@@ -901,7 +914,8 @@ def write_outputs(records: list[dict], report_path: Path,
                   header_extra: str = "",
                   with_confidence: bool = False,
                   extra: dict | None = None,
-                  source_json: str = "") -> dict:
+                  source_json: str = "",
+                  summary_extra: dict | None = None) -> dict:
     """写 JSON + Markdown + 每个 FRESH 包的 Playbook（幂等）。"""
     generated_at = generated_at or time.strftime("%Y-%m-%d %H:%M:%S")
     records = sorted(records, key=lambda r: (r.get("repo", ""),
@@ -969,6 +983,10 @@ def write_outputs(records: list[dict], report_path: Path,
         },
         "records": records,
     }
+    # M501：本轮扫描仓的 S0 闭环元数据分账（与 A/B 计数并列，不参与分板）。
+    if isinstance(summary_extra, dict):
+        for key, value in summary_extra.items():
+            payload["summary"][key] = value
     if isinstance(extra, dict):
         daily = extra.get("daily")
         if isinstance(daily, dict):

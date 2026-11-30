@@ -16206,6 +16206,225 @@ check("M497：M493 雷达段落逐字不变（含在报告中）",
       _M497_RADAR_TEXT in _lhr360.render_report(
           [_M497_SQLI, _M497_HASH] + _M497_RADAR_RECS), True)
 
+# --- [361] M499–M501：S0 闭环元数据 / 硬排除 / 排序 / S3 联动 ---
+print("\n[361] M499–M501：S0 闭环元数据 / 硬排除 / 闭环排序 / S3 联动")
+import time as _time361                                         # noqa: E402
+import os as _os361                                             # noqa: E402
+
+_M499_ROOT = Path(_ws_mkdtemp("smoke_m499_"))
+_M499_META = Path(_ws_mkdtemp("smoke_m499_meta_")) / "scout_meta"
+
+
+def _m499_repo(name: str, files: dict) -> Path:
+    root = _M499_ROOT / name
+    for rel, text in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+_M499_SEC = _m499_repo("sec", {"SECURITY.md": "# Security policy\n"})
+_M499_GH_SEC = _m499_repo("ghsec", {".github/SECURITY.md": "# Policy\n"})
+_M499_AI_RESTRICT = _m499_repo(
+    "ai_restrict", {"AI_POLICY.md":
+                    "AI-generated contributions are prohibited.\n"})
+_M499_AI_BAN = _m499_repo(
+    "ai_ban", {"AI_POLICY.md":
+               "We do not accept AI-generated pull requests.\n"})
+_M499_AI_NORMAL = _m499_repo(
+    "ai_normal", {"AI_POLICY.md":
+                  "We use AI tools for translation; all code is reviewed.\n"})
+_M499_CONTRIB = _m499_repo(
+    "contrib", {"CONTRIBUTING.md":
+                "Contributors must disclose AI usage in the PR description.\n"})
+_M499_GENERIC = _m499_repo(
+    "generic", {"CONTRIBUTING.md": "Run the test suite before submitting.\n"})
+_M499_NONE = _m499_repo("none", {"README.md": "# app\n"})
+
+check("M499：根 SECURITY.md → has_security_md=True",
+      target_scout.backfill_meta_from_repo(
+          _M499_SEC, "acme/m499-sec", meta_dir=_M499_META)["has_security_md"],
+      True)
+check("M499：.github/SECURITY.md 同样命中",
+      target_scout.backfill_meta_from_repo(
+          _M499_GH_SEC, "acme/m499-ghsec", meta_dir=_M499_META)
+      ["has_security_md"], True)
+check("M499：无 SECURITY.md 不冒充 False",
+      target_scout.backfill_meta_from_repo(
+          _M499_NONE, "acme/m499-none", meta_dir=_M499_META)
+      ["has_security_md"], None)
+check("M499：AI_POLICY 限制语义 → restricted",
+      target_scout.backfill_meta_from_repo(
+          _M499_AI_RESTRICT, "acme/m499-ai1", meta_dir=_M499_META)
+      ["ai_policy"], "restricted")
+check("M499：do not accept AI → restricted",
+      target_scout.backfill_meta_from_repo(
+          _M499_AI_BAN, "acme/m499-ai2", meta_dir=_M499_META)
+      ["ai_policy"], "restricted")
+check("M499：AI_POLICY 普通文本 → normal",
+      target_scout.backfill_meta_from_repo(
+          _M499_AI_NORMAL, "acme/m499-ai3", meta_dir=_M499_META)
+      ["ai_policy"], "normal")
+check("M499：CONTRIBUTING 要求披露 AI → restricted",
+      target_scout.backfill_meta_from_repo(
+          _M499_CONTRIB, "acme/m499-ai4", meta_dir=_M499_META)
+      ["ai_policy"], "restricted")
+check("M499：普通 CONTRIBUTING 不判 normal/restricted",
+      target_scout.backfill_meta_from_repo(
+          _M499_GENERIC, "acme/m499-ai5", meta_dir=_M499_META)
+      ["ai_policy"], "unknown")
+check("M499：本地回填写回 7 天缓存",
+      target_scout.read_meta("acme/m499-sec",
+                             meta_dir=_M499_META)["has_security_md"], True)
+# 7 天 TTL：过期后 read_meta 不命中，但原始正文仍可用于合并。
+_M499_CACHE_SLUG = "acme/m499-cache"
+target_scout.write_meta(_M499_CACHE_SLUG,
+                        {"has_security_md": True, "ai_policy": "normal"},
+                        meta_dir=_M499_META)
+check("M499：缓存命中返回完整字段",
+      (target_scout.read_meta(_M499_CACHE_SLUG, meta_dir=_M499_META)
+       ["has_security_md"],
+       target_scout.read_meta(_M499_CACHE_SLUG, meta_dir=_M499_META)
+       ["ai_policy"]), (True, "normal"))
+_M499_CACHE_PATH = target_scout.meta_path(_M499_CACHE_SLUG, _M499_META)
+_M499_PAYLOAD = _json360.loads(_M499_CACHE_PATH.read_text(encoding="utf-8"))
+_M499_PAYLOAD["ts"] = _time361.time() - 8 * 86400
+_M499_CACHE_PATH.write_text(_json360.dumps(_M499_PAYLOAD), encoding="utf-8")
+check("M499：超过 7 天缓存不命中",
+      target_scout.read_meta(_M499_CACHE_SLUG, meta_dir=_M499_META), None)
+check("M499：过期缓存仍可按原始正文合并",
+      target_scout._read_meta_raw(_M499_CACHE_SLUG, _M499_META)
+      ["has_security_md"], True)
+_M499_ENV = Path(_os361.environ["NEXUS_SCOUT_CACHE_DIR"])
+check("M499：meta 目录受 NEXUS_SCOUT_CACHE_DIR 沙箱约束",
+      str(target_scout._meta_dir()).startswith(str(_M499_ENV)), True)
+check("M499：沙箱 meta 路径是 scout_meta 子目录",
+      target_scout._meta_dir().name, "scout_meta")
+# HTTP 探测：预算/缓存/降级三态。
+_M499_CALLS: list[str] = []
+
+
+def _m499_get(url, timeout=20.0):
+    _M499_CALLS.append(url)
+    if "/contents/SECURITY.md" in url:
+        return True, {"type": "file", "name": "SECURITY.md"}, ""
+    if "/security-advisories" in url:
+        return True, [], ""
+    return False, None, "http_404"
+
+
+_M499_PROBE = target_scout.probe_meta(
+    "acme/m499-probe", meta_dir=_M499_META, budget_left=3, get_fn=_m499_get)
+check("M499：预算内探测 SECURITY.md + GHSA（2 请求）",
+      (_M499_PROBE["requests"], _M499_PROBE["data"]["has_security_md"],
+       _M499_PROBE["data"]["has_published_ghsa"]), (2, True, False))
+_M499_CALLS.clear()
+_M499_PROBE2 = target_scout.probe_meta(
+    "acme/m499-probe", meta_dir=_M499_META, budget_left=3, get_fn=_m499_get)
+check("M499：7 天缓存内二次探测 0 请求",
+      (_M499_PROBE2["requests"], len(_M499_CALLS)), (0, 0))
+_M499_CALLS.clear()
+_M499_PROBE3 = target_scout.probe_meta(
+    "acme/m499-nobudget", meta_dir=_M499_META, budget_left=0, get_fn=_m499_get)
+check("M499：预算不足优雅降级为 None/unknown",
+      (_M499_PROBE3["requests"], _M499_PROBE3["degraded"],
+       _M499_PROBE3["data"]["has_security_md"],
+       _M499_PROBE3["data"]["ai_policy"]), (0, True, None, "unknown"))
+check("M499：预算不足时一次网络请求都不发", len(_M499_CALLS), 0)
+
+# --- M500：归档/镜像/僵尸硬排除 + 闭环就绪排序 ---
+_M500_PAYLOAD = {"items": [
+    {"full_name": "acme/live-erp", "stargazers_count": 400,
+     "description": "ERP backend", "has_issues": True,
+     "pushed_at": "2026-11-20T00:00:00Z"},
+    {"full_name": "acme/dead-crm", "stargazers_count": 9000,
+     "description": "CRM backend", "has_issues": True, "archived": True,
+     "pushed_at": "2026-11-20T00:00:00Z"},
+    {"full_name": "acme/mirror-erp", "stargazers_count": 9000,
+     "description": "Mirror of upstream/erp", "has_issues": True,
+     "pushed_at": "2026-11-20T00:00:00Z"},
+    {"full_name": "acme/mirror2-erp", "stargazers_count": 9000,
+     "description": "ERP backend", "has_issues": True,
+     "mirror_url": "https://gitlab.com/x/erp",
+     "pushed_at": "2026-11-20T00:00:00Z"},
+]}
+_M500_COUNTERS: dict = {}
+_M500_ITEMS, _, _ = target_scout._parse_search(
+    _M500_PAYLOAD, "java", counters=_M500_COUNTERS)
+check("M500：归档/镜像项在建候选时硬排除",
+      [x["slug"] for x in _M500_ITEMS], ["acme/live-erp"])
+check("M500：硬排除单独计数（不改 3 元组返回）",
+      _M500_COUNTERS.get("dropped_dead"), 3)
+check("M500：一年未 push 且无 SECURITY.md → 僵尸项",
+      target_scout.is_zombie_target(
+          {"pushed_at": "2024-01-01T00:00:00Z"},
+          today=target_scout._dt.date(2026, 12, 1)), True)
+check("M500：老项有 SECURITY.md 不算僵尸",
+      target_scout.is_zombie_target(
+          {"pushed_at": "2024-01-01T00:00:00Z", "has_security_md": True},
+          today=target_scout._dt.date(2026, 12, 1)), False)
+_M500_SORT = [
+    {"slug": "acme/plain", "stars": 900, "has_issues": True,
+     "pushed_at": "2026-11-20T00:00:00Z"},
+    {"slug": "acme/security", "stars": 900, "has_issues": True,
+     "has_security_md": True, "pushed_at": "2026-11-20T00:00:00Z"},
+    {"slug": "acme/ghsa", "stars": 900, "has_issues": True,
+     "has_published_ghsa": True, "pushed_at": "2026-11-20T00:00:00Z"},
+    {"slug": "acme/restricted", "stars": 900, "has_issues": True,
+     "has_security_md": True, "ai_policy": "restricted",
+     "pushed_at": "2026-11-20T00:00:00Z"},
+]
+_M500_ORDER = [x["slug"] for x in target_scout._merge_round_robin(
+    {"java": _M500_SORT}, ["java"])]
+check("M500：同等 star 有 SECURITY.md 的排第一",
+      _M500_ORDER[0], "acme/security")
+check("M500：GHSA 项排在无闭环通道项前面",
+      _M500_ORDER.index("acme/ghsa") < _M500_ORDER.index("acme/plain"), True)
+check("M500：restricted 降权但不剔除",
+      "acme/restricted" in _M500_ORDER, True)
+check("M500：restricted 排在正常 SECURITY.md 之后",
+      _M500_ORDER.index("acme/restricted")
+      > _M500_ORDER.index("acme/security"), True)
+
+# --- M501：S0 → S3 signal/分档 + Playbook AI 政策提示 ---
+_M501_SEC = _m495_rec(category="sqli", has_security_md=True, unit="Ctl.run")
+_M501_GHSA = _m495_rec(category="sqli", has_published_ghsa=True, unit="Ctl.x")
+check("M501：SECURITY.md 显著提高 signal",
+      _lhr360._signal(_M501_SEC) >= 80, True)
+check("M501：历史 GHSA 同样提高 signal",
+      _lhr360._signal(_M501_GHSA) >= 80, True)
+check("M501：sqli + SECURITY.md 仍判 A1",
+      _lhr360.value_tier(_M501_SEC), "A1")
+check("M501：ai_policy=restricted 使 A1 → A2",
+      _lhr360.value_tier({**_M501_SEC, "ai_policy": "restricted"}), "A2")
+check("M501：ai_policy=restricted 使 A2 → A3",
+      _lhr360.value_tier(dict(_m495_rec(category="sqli"),
+                              ai_policy="restricted")), "A3")
+check("M501：A3 不因 restricted 再降",
+      _lhr360.value_tier(dict(_m495_rec(category="hash"),
+                              ai_policy="restricted")), "A3")
+_M501_PB = _lhr360.render_playbook(
+    {**_M501_SEC, "ai_policy": "restricted"})
+check("M501：restricted 的 Playbook 带 AI_POLICY 提示",
+      "[AI_POLICY: restricted" in _M501_PB, True)
+check("M501：非 restricted 的 Playbook 不带提示",
+      "[AI_POLICY: restricted" in _lhr360.render_playbook(_M501_SEC), False)
+_M501_TMP = Path(_ws_mkdtemp("smoke_m501_out_"))
+_lhr360.write_outputs([_M501_SEC], _M501_TMP / "r.md", _M501_TMP / "r.json",
+                      _M501_TMP / "packs",
+                      summary_extra={"with_security_md": 1,
+                                     "restricted_ai_policy": 0})
+_M501_JSON = _json360.loads(
+    (_M501_TMP / "r.json").read_text(encoding="utf-8"))
+check("M501：daily summary 输出 with_security_md/restricted_ai_policy",
+      (_M501_JSON["summary"]["with_security_md"],
+       _M501_JSON["summary"]["restricted_ai_policy"]), (1, 0))
+check("M501：旧 JSON 无 ai_policy 字段渲染不报错",
+      bool(_lhr360.render_playbook(
+          {**_m495_rec(category="sqli"), "ai_policy": None})), True)
+
 check("M148：失败清单为空", len(FAILS), 0)
 
 print()

@@ -656,6 +656,9 @@ def run(*, languages=("java", "python", "solidity"), days: int = 14,
     incomplete_dedup = 0
     scanned_slots = 0
     cooldown_skipped = 0
+    # M501：本轮扫描仓的 S0 闭环元数据分账（只统计真正实扫的仓）。
+    scan_meta = {"repos": 0, "with_security_md": 0,
+                 "restricted_ai_policy": 0}
 
     for _idx, item in enumerate(items):
         if scanned_slots >= max(1, int(limit)):
@@ -721,11 +724,30 @@ def run(*, languages=("java", "python", "solidity"), days: int = 14,
                     continue
                 repo = Path(sync["path"])
 
+            # M499③：克隆完成后零 API 本地回填（SECURITY.md / AI_POLICY.md
+            # / CONTRIBUTING.md）。失败不阻断选仓/扫描，结果写回 7 天缓存，
+            # 下一轮 target_scout 直接复用。
+            meta = {k: item.get(k) for k in target_scout.META_FIELDS
+                    if item.get(k) is not None}
+            try:
+                local_meta = target_scout.backfill_meta_from_repo(
+                    repo, slug,
+                    last_commit_at=str(item.get("pushed_at")
+                                       or meta.get("last_commit_at") or ""))
+                for _key in target_scout.META_FIELDS:
+                    if local_meta.get(_key) is not None:
+                        meta[_key] = local_meta[_key]
+            except Exception:                                # noqa: BLE001
+                pass
+
             res = process_repo(slug, repo, entry, dedup_online=dedup_online,
                                max_roots=max_roots,
                                max_head_age_days=max_head_age_days,
                                dedup_fn=dedup_fn, repo_timeout=repo_timeout,
                                recent_boost=recent_boost)
+            # M499：元数据挂到本轮记录上（M501 的 signal/分档直接消费）。
+            for _rec in res.get("records") or []:
+                target_scout.apply_meta_to_item(_rec, meta)
             if res["skipped_unchanged"]:
                 state["repos"][slug] = res["entry"]
                 ledger.append({"slug": slug, "result": "SKIPPED",
@@ -782,10 +804,18 @@ def run(*, languages=("java", "python", "solidity"), days: int = 14,
             records.extend(new)
             state["repos"][slug] = res["entry"]
             scanned_slots += 1
+            scan_meta["repos"] += 1
+            if meta.get("has_security_md") is True:
+                scan_meta["with_security_md"] += 1
+            if str(meta.get("ai_policy") or "") == \
+                    target_scout.AI_POLICY_RESTRICTED:
+                scan_meta["restricted_ai_policy"] += 1
             ledger.append({"slug": slug, "result": "SCANNED",
                            "head_sha": res["head_sha"],
                            "new_roots": len(new),
-                           "fresh_total": res["entry"].get("fresh_total", 0)})
+                           "fresh_total": res["entry"].get("fresh_total", 0),
+                           "has_security_md": meta.get("has_security_md"),
+                           "ai_policy": meta.get("ai_policy")})
         except Exception as e:                                # noqa: BLE001
             reason = f"{type(e).__name__}: {e}"[:300]
             # M405：超时/异常同样入账（last_failed_at），避免下一轮再卡 300s。
@@ -828,6 +858,15 @@ def run(*, languages=("java", "python", "solidity"), days: int = 14,
         "version_verified": version_stats["verified"],
         "version_unverified": version_stats["unverified"],
         "version_blocked": version_stats["blocked"][:20],
+        # M501：S0 闭环元数据（本轮实扫仓；空值不冒充 False）。
+        "meta_repos": scan_meta["repos"],
+        "with_security_md": scan_meta["with_security_md"],
+        "restricted_ai_policy": scan_meta["restricted_ai_policy"],
+        "meta_cache_hits": int(scout.get("meta_cache_hits") or 0),
+        "meta_probes": int(scout.get("meta_probes") or 0),
+        "meta_degraded": int(scout.get("meta_degraded") or 0),
+        "dropped_dead": int(scout.get("dropped_dead") or 0),
+        "dropped_zombie": int(scout.get("dropped_zombie") or 0),
         "evict_skipped": evict_skipped,
         "incomplete_dedup": incomplete_dedup,
         "recent_90d_roots": sum(1 for r in records if r.get("recent_90d")),
@@ -871,7 +910,9 @@ def run(*, languages=("java", "python", "solidity"), days: int = 14,
                              incomplete_dedup=incomplete_dedup,
                              candidates=len(items),
                              version_stats=version_stats),
-        with_confidence=True, extra={"daily": daily_meta})
+        with_confidence=True, extra={"daily": daily_meta},
+        summary_extra={"with_security_md": scan_meta["with_security_md"],
+                       "restricted_ai_policy": scan_meta["restricted_ai_policy"]})
     try:
         shutil.copyfile(report, _snap_report)
         shutil.copyfile(json_path, _snap_json)

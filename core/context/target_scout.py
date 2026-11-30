@@ -63,6 +63,377 @@ def _cache_dir(explicit: Path | str | None = None) -> Path:
     return Path(env) if env else DEFAULT_CACHE_DIR
 
 
+# ---------------- M499：S0 闭环元数据（7 天磁盘缓存 + 零 API 本地回填） ----------------
+#
+# 目标：选仓阶段就知道"这个仓有没有 SECURITY.md / 历史 GHSA / 是否限制
+# AI 报告"，而不是克隆扫完才发现没有私密披露通道。三条纪律：
+#   ① 元数据缓存 7 天 TTL，按 slug 的 sha1 落盘，命中 0 网络请求；
+#   ② 联网探测只在**搜索预算仍有剩余**时做，预算不足/离线优雅降级为
+#      None / "unknown"，绝不阻断选仓；
+#   ③ 克隆完成后用本地文件零 API 回填（SECURITY.md / AI_POLICY.md /
+#      CONTRIBUTING.md），回写缓存供下一轮直接复用。
+META_CACHE_TTL = 7 * 86400                     # 7 天
+DEFAULT_META_DIR = (Path(__file__).resolve().parents[2] / ".cache" /
+                    "scout_meta")
+# 元数据结构固定字段；缺字段一律按 None / "unknown" 读，兼容旧缓存。
+META_FIELDS = ("has_security_md", "has_published_ghsa", "ai_policy",
+               "last_commit_at", "archived", "is_mirror")
+AI_POLICY_NORMAL = "normal"
+AI_POLICY_RESTRICTED = "restricted"
+AI_POLICY_UNKNOWN = "unknown"
+AI_POLICIES = (AI_POLICY_NORMAL, AI_POLICY_RESTRICTED, AI_POLICY_UNKNOWN)
+SECURITY_FILES = ("SECURITY.md", ".github/SECURITY.md")
+# 本地扫描的 AI 政策文本来源（任务列的四类 + 常见的 .github 变体）。
+AI_POLICY_FILES = ("AI_POLICY.md", ".github/AI_POLICY.md",
+                   "CONTRIBUTING.md", ".github/CONTRIBUTING.md")
+_AI_POLICY_MAX_BYTES = 200_000
+# 受限 AI 政策的判定：AI 词 + 禁止/必须披露语义。宁可多标 restricted
+# 交人工核验，也不要把"禁止 AI 报告"的仓当普通仓去外发。
+_AI_TERM = (r"(?:ai|a\.i\.|llm|large[- ]language[- ]model|"
+            r"machine[- ]generated|ai[- ]generated|ai[- ]assisted|"
+            r"generative[- ]ai)")
+_AI_RESTRICTED_RES = (
+    re.compile(r"(?:prohibit(?:ed|ion)?|ban(?:ned)?|forbid(?:den)?|"
+               r"disallow(?:ed)?)\b[^.\n]{0,160}" + _AI_TERM, re.I),
+    re.compile(_AI_TERM + r"\b[^.\n]{0,160}\b(?:is|are)\s+(?:strictly\s+)?"
+               r"(?:prohibited|banned|forbidden|disallowed|not\s+accepted)",
+               re.I),
+    re.compile(r"(?:\bdo not\b|don't|does not|doesn't|cannot|can't|"
+               r"will not|won't|must not|never)\s+"
+               r"(?:accept|allow|permit|use|merge|include)\b[^.\n]{0,160}"
+               + _AI_TERM, re.I),
+    re.compile(r"\bnot\s+(?:accepted|allowed|permitted)\b[^.\n]{0,120}"
+               + _AI_TERM, re.I),
+    re.compile(r"(?:must|shall|required to|requires?|needs? to)\s+"
+               r"(?:be\s+)?disclos(?:e|ed|ing|ure)\b[^.\n]{0,120}"
+               r"(?:" + _AI_TERM + r"|\bai\b)", re.I),
+    re.compile(r"\bdisclos(?:e|ing|ure)\b[^.\n]{0,80}"
+               r"(?:ai[- ]assisted|ai[- ]generated|\bai\b|\bllm\b)", re.I),
+)
+
+
+def _meta_dir(explicit: Path | str | None = None) -> Path:
+    """元数据缓存目录：显式参数 > NEXUS_SCOUT_CACHE_DIR/scout_meta > 默认。
+
+    测试只要设了 `NEXUS_SCOUT_CACHE_DIR`，元数据就落在同一个沙箱里，
+    绝不污染实盘 `.cache/scout_meta`。
+    """
+    if explicit is not None:
+        return Path(explicit)
+    env = (os.getenv("NEXUS_SCOUT_CACHE_DIR") or "").strip()
+    return Path(env) / "scout_meta" if env else DEFAULT_META_DIR
+
+
+def meta_path(slug: str, meta_dir: Path | str | None = None) -> Path:
+    key = hashlib.sha1(str(slug or "").encode("utf-8")).hexdigest()
+    return _meta_dir(meta_dir) / f"{key}.json"
+
+
+def _is_real_meta_dir(meta_dir: Path | str | None = None) -> bool:
+    if (os.getenv("NEXUS_SCOUT_CACHE_DIR") or "").strip():
+        return False
+    if meta_dir is None:
+        return True
+    try:
+        return Path(meta_dir).resolve() == DEFAULT_META_DIR.resolve()
+    except OSError:
+        return False
+
+
+def empty_meta() -> dict:
+    return {"has_security_md": None, "has_published_ghsa": None,
+            "ai_policy": AI_POLICY_UNKNOWN, "last_commit_at": "",
+            "archived": None, "is_mirror": None,
+            "security_checked_at": 0.0, "ghsa_checked_at": 0.0,
+            "source": ""}
+
+
+def _read_meta_raw(slug: str,
+                   meta_dir: Path | str | None = None) -> dict | None:
+    """读缓存正文（忽略 TTL；仅供合并/测试，不是对外口径）。"""
+    path = meta_path(slug, meta_dir)
+    try:
+        if not path.is_file():
+            return None
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict) or not isinstance(payload.get("data"), dict):
+        return None
+    data = dict(payload["data"])
+    data["_ts"] = float(payload.get("ts") or 0)
+    data["_slug"] = str(payload.get("slug") or slug)
+    return data
+
+
+def read_meta(slug: str, *, meta_dir: Path | str | None = None,
+              ttl: int = META_CACHE_TTL) -> dict | None:
+    """7 天内的元数据缓存；未命中/过期/坏文件返回 None（不抛异常）。"""
+    data = _read_meta_raw(slug, meta_dir)
+    if data is None:
+        return None
+    if time.time() - float(data.get("_ts") or 0) > max(0, int(ttl)):
+        return None
+    data.pop("_ts", None)
+    data.pop("_slug", None)
+    return _normalize_meta(data)
+
+
+def _normalize_meta(data: dict) -> dict:
+    out = empty_meta()
+    for key in META_FIELDS:
+        if key in data:
+            out[key] = data[key]
+    for key in ("security_checked_at", "ghsa_checked_at"):
+        try:
+            out[key] = float(data.get(key) or 0.0)
+        except (TypeError, ValueError):
+            out[key] = 0.0
+    out["source"] = str(data.get("source") or "")
+    return out
+
+
+def write_meta(slug: str, data: dict, *,
+               meta_dir: Path | str | None = None,
+               merge: bool = True) -> dict:
+    """原子写元数据；merge=True 时与旧缓存合并（新值覆盖同名字段）。
+
+    默认实盘目录拒绝 acme/example 测试夹具（与 `_write_cache` 同口径）。
+    """
+    if _is_real_meta_dir(meta_dir) and str(slug or "").startswith(
+            ("acme/", "example/")):
+        return _normalize_meta(dict(data))
+    current = _read_meta_raw(slug, meta_dir) or {}
+    if merge:
+        merged = {**{k: v for k, v in current.items()
+                    if not str(k).startswith("_")}, **dict(data)}
+    else:
+        merged = dict(data)
+    payload = {"ts": time.time(), "slug": str(slug or ""),
+               "data": _jsonable_meta(merged)}
+    path = meta_path(slug, meta_dir)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.parent / f"{path.stem}.{os.getpid()}.tmp"
+        tmp.write_text(json.dumps(payload, ensure_ascii=False),
+                       encoding="utf-8")
+        tmp.replace(path)
+    except (OSError, ValueError, TypeError):
+        pass
+    return _normalize_meta(merged)
+
+
+def _jsonable_meta(data: dict) -> dict:
+    out = {}
+    for key, value in data.items():
+        if isinstance(value, (str, int, float, bool)) or value is None:
+            out[key] = value
+    return out
+
+
+def detect_ai_policy(text: str) -> str:
+    """从政策文本判定 restricted / normal；无文本返回 unknown。
+
+    只看**明确限制语义**：`AI-generated are prohibited` / `do not accept AI`
+    / `must disclose AI` 等。普通提及（"we use AI tools"）不算受限。
+    """
+    body = str(text or "")
+    if not body.strip():
+        return AI_POLICY_UNKNOWN
+    for pattern in _AI_RESTRICTED_RES:
+        if pattern.search(body):
+            return AI_POLICY_RESTRICTED
+    return AI_POLICY_NORMAL
+
+
+def _read_local_text(repo: Path, rel: str) -> str:
+    path = Path(repo) / rel
+    try:
+        if not path.is_file():
+            return ""
+        if path.stat().st_size > _AI_POLICY_MAX_BYTES:
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                return fh.read(_AI_POLICY_MAX_BYTES)
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def backfill_meta_from_repo(repo: Path, slug: str, *,
+                            meta_dir: Path | str | None = None,
+                            last_commit_at: str = "") -> dict:
+    """M499③：克隆后零 API 本地回填，并回写 7 天缓存。
+
+    - 有 `SECURITY.md` / `.github/SECURITY.md` → has_security_md=True；
+      两者都没有时保持 None（本地看不到 ≠ 远端一定没有）。
+    - `AI_POLICY.md` 明确受限 → restricted；存在但未受限 → normal；
+      `CONTRIBUTING.md` 只在命中受限语义时判 restricted，普通文本不据此
+      断言 normal。
+    - 不联网、不改目标仓；任何读失败都降级为 None/unknown。
+    """
+    repo = Path(repo)
+    has_security = any((repo / rel).is_file() for rel in SECURITY_FILES)
+    ai_policy = AI_POLICY_UNKNOWN
+    policy_text = _read_local_text(repo, "AI_POLICY.md") or \
+        _read_local_text(repo, ".github/AI_POLICY.md")
+    if policy_text:
+        ai_policy = detect_ai_policy(policy_text)
+    else:
+        contrib = (_read_local_text(repo, "CONTRIBUTING.md")
+                   or _read_local_text(repo, ".github/CONTRIBUTING.md"))
+        if contrib and detect_ai_policy(contrib) == AI_POLICY_RESTRICTED:
+            ai_policy = AI_POLICY_RESTRICTED
+    fields = {
+        "has_security_md": True if has_security else None,
+        "ai_policy": ai_policy,
+        "last_commit_at": str(last_commit_at or ""),
+        "source": "local_backfill",
+        # 本地已扫过两个标准位置：无论有没有，都记为"本轮已核验"，
+        # 避免下一轮再用 API 重复探测同一件事。
+        "security_checked_at": time.time(),
+    }
+    return write_meta(slug, fields, meta_dir=meta_dir)
+
+
+def _contents_probe(slug: str, rel: str, get_fn) -> tuple[bool | None, int]:
+    """只读探测单文件：200→True，404→False，其它→None。返回 (值, 请求数)。"""
+    url = f"{GH_API}/repos/{slug}/contents/{rel}"
+    ok, data, err = get_fn(url)
+    if ok and isinstance(data, dict):
+        return True, 1
+    if not ok and str(err).startswith("http_404"):
+        return False, 1
+    return None, 1
+
+
+def probe_meta(slug: str, *, meta_dir: Path | str | None = None,
+               allow_online: bool = True, budget_left: int = 0,
+               get_fn=None, ttl: int = META_CACHE_TTL) -> dict:
+    """M499②：预算受限的只读元数据探测（社区数据 + GHSA）。
+
+    返回 {"data": meta, "requests": n, "from_cache": bool, "degraded": bool}。
+    只读、幂等、绝不因网络失败抛异常；`budget_left` 之外的请求一次不发。
+    """
+    cached = read_meta(slug, meta_dir=meta_dir, ttl=ttl)
+    base = cached or empty_meta()
+    now = time.time()
+    fresh_security = (now - float(base.get("security_checked_at") or 0)
+                      <= ttl)
+    fresh_ghsa = (now - float(base.get("ghsa_checked_at") or 0) <= ttl)
+    if cached is not None and fresh_security and fresh_ghsa:
+        return {"data": cached, "requests": 0, "from_cache": True,
+                "degraded": False}
+    if not allow_online or budget_left < 1:
+        return {"data": {**base, "has_security_md":
+                         base.get("has_security_md"),
+                         "ai_policy": base.get("ai_policy") or
+                         AI_POLICY_UNKNOWN},
+                "requests": 0, "from_cache": cached is not None,
+                "degraded": True}
+    get_fn = get_fn or _get
+    fields: dict = {"source": "probe"}
+    requests = 0
+    left = max(0, int(budget_left))
+    if not fresh_security:
+        value, used = _contents_probe(slug, SECURITY_FILES[0], get_fn)
+        requests += used
+        left -= used
+        if value is False and left >= 1:
+            value2, used2 = _contents_probe(slug, SECURITY_FILES[1], get_fn)
+            requests += used2
+            left -= used2
+            if value2 is not None:
+                value = value2
+        fields["has_security_md"] = value
+        if value is not None:
+            fields["security_checked_at"] = now
+    if not fresh_ghsa and left >= 1:
+        ok, data, err = get_fn(
+            f"{GH_API}/repos/{slug}/security-advisories?per_page=1")
+        requests += 1
+        left -= 1
+        if ok and isinstance(data, list):
+            fields["has_published_ghsa"] = bool(data)
+            fields["ghsa_checked_at"] = now
+        elif not ok and str(err).startswith("http_404"):
+            fields["has_published_ghsa"] = False
+            fields["ghsa_checked_at"] = now
+    if requests == 0:
+        return {"data": base, "requests": 0, "from_cache": cached is not None,
+                "degraded": True}
+    merged = write_meta(slug, fields, meta_dir=meta_dir)
+    return {"data": merged, "requests": requests,
+            "from_cache": False, "degraded": False}
+
+
+def apply_meta_to_item(item: dict, meta: dict | None) -> dict:
+    """把元数据字段挂到候选 dict（只覆盖非 None 的确定值）。"""
+    if not isinstance(item, dict) or not isinstance(meta, dict):
+        return item
+    for key in META_FIELDS:
+        value = meta.get(key)
+        if value is not None:
+            item[key] = value
+    item.setdefault("ai_policy", AI_POLICY_UNKNOWN)
+    return item
+
+
+def is_dead_target(item: dict) -> bool:
+    """M500①：归档仓 / 明显镜像仓（归档标记或 mirror_url / 描述）。"""
+    if item.get("archived") is True:
+        return True
+    if str(item.get("mirror_url") or "").strip():
+        return True
+    desc = str(item.get("description") or "").lower()
+    return "mirror of" in desc or desc.startswith("mirror:")
+
+
+def is_zombie_target(item: dict, today: _dt.date | None = None,
+                     max_age_days: int = 365) -> bool:
+    """M500①：一年没 push 且没有 SECURITY.md 的僵尸仓。"""
+    if item.get("has_security_md") is True:
+        return False
+    stamp = _ts_epoch(str(item.get("last_commit_at")
+                         or item.get("pushed_at") or ""))
+    if stamp is None:
+        return False
+    today = today or _dt.date.today()
+    cutoff = (_dt.datetime.combine(today, _dt.time())
+              - _dt.timedelta(days=max(1, int(max_age_days)))).timestamp()
+    return stamp < cutoff
+
+
+def closure_readiness(item: dict) -> int:
+    """M500②：闭环就绪分（越大越优先）。
+
+    SECURITY.md / 历史 GHSA 显著加分（100 / 60），近 30 天活跃 +30；
+    `ai_policy=restricted` 扣 40 但**不剔除**；stars 只作小幅区分（≤20）。
+    """
+    score = 0
+    if item.get("has_security_md") is True:
+        score += 100
+    if item.get("has_published_ghsa") is True:
+        score += 60
+    if str(item.get("ai_policy") or "") == AI_POLICY_RESTRICTED:
+        score -= 40
+    stamp = _ts_epoch(str(item.get("last_commit_at")
+                         or item.get("pushed_at") or ""))
+    if stamp is not None:
+        age_days = (time.time() - stamp) / 86400.0
+        if age_days <= 30:
+            score += 30
+        elif age_days <= 90:
+            score += 15
+        elif age_days <= 365:
+            score += 5
+    try:
+        stars = max(0, int(item.get("stars") or 0))
+    except (TypeError, ValueError):
+        stars = 0
+    score += min(20, int((stars ** 0.5) / 3))
+    return score
+
+
 OFFLINE_SEEDS = [
     {"slug": "newbee-ltd/newbee-mall-api", "stars": 1200, "language": "Java"},
     {"slug": "newbee-ltd/newbee-mall", "stars": 4800, "language": "Java"},
@@ -414,15 +785,19 @@ def _offline(language: str, min_stars: int, max_stars: int,
             "items": items[:limit], "dropped": 0, "error": ""}
 
 
-def _parse_search(payload: dict,
-                  language: str) -> tuple[list[dict], int, int]:
+def _parse_search(payload: dict, language: str,
+                  counters: dict | None = None
+                  ) -> tuple[list[dict], int, int]:
     """把 GitHub 搜索响应转成候选项。
 
-    返回 (items, 教学仓剔除数, 工具库剔除数)。
+    返回 (items, 教学仓剔除数, 工具库剔除数) —— 保持 3 元组兼容既有调用。
+    M500 的归档/镜像剔除数写进可选 `counters["dropped_dead"]`，不改返回
+    形状（大量既有断言按 3 元组解包）。
     """
     items: list[dict] = []
     dropped = 0
     dropped_tool = 0
+    dropped_dead = 0
     for it in (payload.get("items") or []):
         slug = it.get("full_name") or ""
         if not slug:
@@ -439,12 +814,29 @@ def _parse_search(payload: dict,
         if is_tool_lib(slug, desc, topics):
             dropped_tool += 1
             continue
+        # M500：归档仓 / 明显镜像仓在建候选时就丢弃（0 网络成本）。
+        mirror_url = str(it.get("mirror_url") or "").strip()
+        archived = bool(it.get("archived"))
+        candidate = {"archived": archived, "mirror_url": mirror_url,
+                     "is_mirror": bool(mirror_url)}
+        if is_dead_target({**candidate, "description": desc}):
+            dropped_dead += 1
+            continue
         has_issues = bool(it.get("has_issues", True))
         items.append({
             "slug": slug,
             "stars": int(it.get("stargazers_count") or 0),
             "language": it.get("language") or language,
             "pushed_at": it.get("pushed_at") or "",
+            # M499：闭环元数据的初始来源（搜索响应已是零额外请求）。
+            "last_commit_at": it.get("pushed_at") or "",
+            "archived": archived,
+            "mirror_url": mirror_url,
+            "is_mirror": bool(mirror_url),
+            # M499：元数据默认值（未探测/未回填前是 None/"unknown"，不是 False）。
+            "has_security_md": None,
+            "has_published_ghsa": None,
+            "ai_policy": AI_POLICY_UNKNOWN,
             "description": desc,
             "has_issues": has_issues,
             # 私密 Security Advisory 无法在无鉴权下探测；有 Issues 的仓优先进
@@ -453,6 +845,8 @@ def _parse_search(payload: dict,
             "topics": topics[:10],
             "source": "github_search",
         })
+    if isinstance(counters, dict):
+        counters["dropped_dead"] = counters.get("dropped_dead", 0) + dropped_dead
     return items, dropped, dropped_tool
 
 
@@ -478,11 +872,12 @@ def scout(language: str = "java", min_stars: int = 300,
 
 def _merge_round_robin(buckets: dict[str, list[dict]],
                        langs: list[str]) -> list[dict]:
-    """按语言分桶排序后轮转交织（M311）。
+    """按语言分桶排序后轮转交织（M311/M500）。
 
-    桶内：有 Issues 优先 → 最近 push → stars；桶间按 langs 顺序轮流取
-    （java #1 → python #1 → solidity #1 → java #2 …），保证前 N 个候选里
-    每种语言都有份，不再被单语言爆量挤占。
+    桶内：闭环就绪分（SECURITY.md / 历史 GHSA / 近 30 天活跃）优先，
+    其次有 Issues、最近 push、stars；`ai_policy=restricted` 只降权不剔除。
+    桶间按 langs 顺序轮流取（java #1 → python #1 → solidity #1 …），
+    保证前 N 个候选里每种语言都有份，不被单语言爆量挤占。
     """
     prepared: dict[str, list[dict]] = {}
     for lang in langs:
@@ -490,13 +885,20 @@ def _merge_round_robin(buckets: dict[str, list[dict]],
         for it in buckets.get(lang) or []:
             cur = uniq.get(it["slug"])
             if (cur is None
-                    or int(it.get("stars") or 0) > int(cur.get("stars") or 0)):
+                    or closure_readiness(it) > closure_readiness(cur)
+                    or (closure_readiness(it) == closure_readiness(cur)
+                        and int(it.get("stars") or 0)
+                        > int(cur.get("stars") or 0))):
                 uniq[it["slug"]] = it
-        vals = sorted(uniq.values(),
-                      key=lambda x: (x.get("pushed_at") or "",
-                                     int(x.get("stars") or 0)),
-                      reverse=True)
-        vals.sort(key=lambda x: not x.get("has_issues"))
+        # M500：闭环就绪分优先（SECURITY.md / GHSA / 活跃度），star 只做小幅
+        # 区分；has_issues 作为次级键保留，最后才是 pushed_at / stars。
+        vals = sorted(
+            uniq.values(),
+            key=lambda x: (closure_readiness(x),
+                           not x.get("has_issues", True),
+                           _ts_epoch(str(x.get("pushed_at") or "")) or 0.0,
+                           int(x.get("stars") or 0)),
+            reverse=True)
         prepared[lang] = vals
 
     ordered: list[dict] = []
@@ -602,7 +1004,17 @@ def scout_daily(languages: list[str] | tuple[str, ...] = ("java", "python",
     dropped = 0
     dropped_tool = 0
     dropped_unchanged = 0
+    dropped_dead = 0
+    dropped_zombie = 0
     online_ok = 0
+    # M499：元数据缓存/探测分账（探测只花搜索预算的剩余额度）。
+    # 显式 cache_dir 时元数据跟着落到同一沙箱，避免测试污染实盘目录。
+    meta_root = (_meta_dir() if cache_dir is None
+                 else Path(cache_dir) / "scout_meta")
+    meta_cache_hits = 0
+    meta_probes = 0
+    meta_degraded = 0
+    _search_counters = {"dropped_dead": 0}
     day_index = today.toordinal()
     # M396：缓存目录 + 本轮统计。cache_hits 计「命中缓存的查询页数」，
     # backfilled 计「从缓存/离线种子补进来的仓数」。
@@ -697,6 +1109,8 @@ def scout_daily(languages: list[str] | tuple[str, ...] = ("java", "python",
                                        if s["track"] == "new_gen"),
                 "items": _ordered[:max(1, limit)],
                 "dropped": 0, "dropped_tool": 0, "dropped_unchanged": 0,
+                "dropped_dead": 0, "dropped_zombie": 0,
+                "meta_cache_hits": 0, "meta_probes": 0, "meta_degraded": 0,
                 "cache_hits": 0, "backfilled": 0,
                 "cache_backfilled": 0, "seed_backfilled": 0,
                 "http_requests": 0, "budget_exhausted": False,
@@ -814,7 +1228,8 @@ def scout_daily(languages: list[str] | tuple[str, ...] = ("java", "python",
         else:
             spec.setdefault("page_used", page)
         online_ok += 1
-        parsed, drop, drop_tool = _parse_search(data, spec["language"])
+        parsed, drop, drop_tool = _parse_search(
+            data, spec["language"], counters=_search_counters)
         if excluded:
             parsed = [x for x in parsed if x.get("slug") not in excluded]
         # M388：已扫仓若远端 pushed_at 不晚于上次扫描时刻，说明自那以后
@@ -844,7 +1259,8 @@ def scout_daily(languages: list[str] | tuple[str, ...] = ("java", "python",
                 if _is_rate_limit(errp):
                     rate_limited = True
                 break
-            more, d2, t2 = _parse_search(datap, spec["language"])
+            more, d2, t2 = _parse_search(
+                datap, spec["language"], counters=_search_counters)
             if excluded:
                 more = [x for x in more if x.get("slug") not in excluded]
             # M444：翻页结果同样要排除未变老仓（pushed_at <= scanned_at）。
@@ -895,7 +1311,8 @@ def scout_daily(languages: list[str] | tuple[str, ...] = ("java", "python",
                 return "stop"
             return "err"
         online_ok += 1
-        parsed, drop, drop_tool = _parse_search(data, lang)
+        parsed, drop, drop_tool = _parse_search(
+            data, lang, counters=_search_counters)
         if excluded:
             parsed = [x for x in parsed if x.get("slug") not in excluded]
         if scanned_at:
@@ -911,7 +1328,8 @@ def scout_daily(languages: list[str] | tuple[str, ...] = ("java", "python",
             ok2, data2, err2 = _fetch(search_url(q, 2, per_page))
             if ok2 and isinstance(data2, dict):
                 online_ok += 1
-                more2, d3, t3 = _parse_search(data2, lang)
+                more2, d3, t3 = _parse_search(
+                    data2, lang, counters=_search_counters)
                 if excluded:
                     more2 = [x for x in more2
                              if x.get("slug") not in excluded]
@@ -974,6 +1392,68 @@ def scout_daily(languages: list[str] | tuple[str, ...] = ("java", "python",
                 break
         if _stop or _candidate_count() >= buffer_limit:
             break
+
+    # ---------------- M499/M500：元数据回填 + 僵尸排除 ----------------
+    # 单个候选最多 2 次探测（SECURITY.md 首页 404 时才查 .github 变体），
+    # 单轮最多探 6 个候选，剩余额度用尽即降级 —— 绝不挤占搜索配额。
+    META_PROBE_MAX_PER_ROUND = 6
+
+    def _enrich_meta(do_probe: bool = True) -> None:
+        nonlocal http_requests, meta_cache_hits, meta_probes, meta_degraded
+        flat: list[dict] = []
+        for vals in buckets.values():
+            flat.extend(vals)
+        # 先按"没有元数据时的就绪分"排，优先给最可能进前列的候选探测。
+        flat.sort(key=closure_readiness, reverse=True)
+        probed = 0
+        for it in flat:
+            slug = str(it.get("slug") or "")
+            if not slug:
+                continue
+            cached = read_meta(slug, meta_dir=meta_root)
+            if cached is not None:
+                meta_cache_hits += 1
+                apply_meta_to_item(it, cached)
+                now = time.time()
+                sec_known = (now - float(cached.get("security_checked_at")
+                                         or 0) <= META_CACHE_TTL)
+                ghsa_known = (now - float(cached.get("ghsa_checked_at")
+                                          or 0) <= META_CACHE_TTL)
+                if sec_known and ghsa_known:
+                    continue
+            if not do_probe:
+                continue
+            left = int(budget) - int(http_requests)
+            if left < 1:
+                meta_degraded += 1
+                continue
+            if probed >= META_PROBE_MAX_PER_ROUND:
+                meta_degraded += 1
+                continue
+            res = probe_meta(slug, meta_dir=meta_root,
+                             allow_online=allow_online, budget_left=left)
+            probed += 1
+            used = int(res.get("requests") or 0)
+            if used:
+                http_requests += used
+                meta_probes += used
+            else:
+                meta_degraded += 1
+            apply_meta_to_item(it, res.get("data") or {})
+
+    def _drop_zombies() -> None:
+        nonlocal dropped_zombie
+        for lang in list(buckets):
+            kept: list[dict] = []
+            for it in buckets[lang]:
+                if is_zombie_target(it, today):
+                    dropped_zombie += 1
+                    continue
+                kept.append(it)
+            buckets[lang] = kept
+
+    _enrich_meta(do_probe=True)
+    _drop_zombies()
 
     # M396/M400：两级回填。
     # 第一级（缓存池）：只要主循环结束时候选不足 limit 就**无条件**启用 ——
@@ -1101,6 +1581,13 @@ def scout_daily(languages: list[str] | tuple[str, ...] = ("java", "python",
         if backfilled and len(ordered) > max(1, int(limit)):
             ordered = ordered[:max(1, int(limit))]
 
+    # 回填进来的候选也要带上缓存元数据（只读缓存，不再花预算），并重排；
+    # 这样本轮新补的仓不会因为"没有 meta"排到有 SECURITY.md 的仓前面。
+    _enrich_meta(do_probe=False)
+    _drop_zombies()
+    ordered = _merge_round_robin(buckets, langs)
+    dropped_dead = int(_search_counters.get("dropped_dead") or 0)
+
     # M405：来源精确归因。`backfilled` 是两级之和，source 细分到
     # 「全种子 / 搜索+种子混合 / 纯搜索」，报告侧据此渲染分账披露行。
     backfilled = cache_backfilled + seed_backfilled
@@ -1119,6 +1606,9 @@ def scout_daily(languages: list[str] | tuple[str, ...] = ("java", "python",
             "items": ordered,
             "dropped": dropped, "dropped_tool": dropped_tool,
             "dropped_unchanged": dropped_unchanged,
+            "dropped_dead": dropped_dead, "dropped_zombie": dropped_zombie,
+            "meta_cache_hits": meta_cache_hits, "meta_probes": meta_probes,
+            "meta_degraded": meta_degraded,
             "cache_hits": cache_hits, "backfilled": backfilled,
             "cache_backfilled": cache_backfilled,
             "seed_backfilled": seed_backfilled,
