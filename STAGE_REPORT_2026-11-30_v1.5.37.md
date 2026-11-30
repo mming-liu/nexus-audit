@@ -1,7 +1,7 @@
 # STAGE REPORT · v1.5.37（M495–M498：去虚假断言 / 版本门禁 / 资产化 / A 板价值分档）
 
 > 基线 `origin/main`：`a26755e`（v1.5.36）
-> 结论：smoke **PASS**（1,965 项断言，v1.5.36 为 1,922；`[360]` +43）/
+> 结论：smoke **PASS**（1,969 项断言，v1.5.36 为 1,922；`[360]` +47）/
 > triage **16/16** / doctor **PASS** / OWASP 回归零漂移
 > （A 15、B 新增 0、合计 1,355）/ pre-push 全绿。
 > 纪律：只读核验、**0 外部提交**（未向任何厂商/CNA/公告渠道发送内容）。
@@ -32,6 +32,10 @@
     "MCP tool invocation surface … rather than an HTTP route"；
   - `cli.py::_build_root_causes` 与 `--summary-json` 的 `root_causes`
     新增 `entry_kind` 透传，`live_hunt._base_record` 落到记录上。
+- 结构化字段落 JSON（机器事实源，不只活在渲染函数里）：A 板记录在
+  `write_outputs` 时写 `reachability_status` / `ai_used_stage` /
+  `value_tier` / `value_score`，`summary` 同时给出
+  `version_verified` / `version_unverified`。
 
 ### 2.2 版本范围补齐与 Playbook 硬阻断
 
@@ -124,14 +128,16 @@
 
 ### 5.1 `benchmarks/smoke_test_chains.py` → `[360]`
 
-43 项断言，覆盖任务要求的正反例：
+43+4 项断言，覆盖任务要求的正反例：
 
 - M495：无 `documented API surface`；`mcp_tool` 不写成 HTTP API；
   `http_route` 归一化；`version_evidence` 缺失必出
   `[BLOCKER: unverified_version` 且位于顶部；已确认版本不输出；
   ⑥ AI 披露段与 `ai_used_stage` 默认/覆盖；旧 JSON 缺字段渲染不报错、
   A/B 计数不变；元数据回填 `through <tag>` 与
-  "tag 存在但代码不在 tag 内 → false"。
+  "tag 存在但代码不在 tag 内 → false"；结构化字段落 JSON；
+  人工确认无 tag 时不把 unknown 写成"已确认"；
+  工具回填的 unverified 可在元数据补齐后重评。
 - M496：`cases.json` 8 单齐全、10 字段完整、ID 无重复、channel 合法、
   kit 存在、索引脱敏（原始 CAN/GHSA 不出现）；事件表追加顺序、
   只增不改、字段齐全、`last_status`、非法 actor 拒绝。
@@ -163,7 +169,7 @@
 
 | 门禁 | 结果 |
 |---|---|
-| `benchmarks/smoke_test_chains.py` | **PASS，1,965 项**（v1.5.36：1,922；`[360]` +43） |
+| `benchmarks/smoke_test_chains.py` | **PASS，1,969 项**（v1.5.36：1,922；`[360]` +47） |
 | `benchmarks/triage_fallbacks.py --check-floor` | **16/16** |
 | `python cli.py doctor` | **PASS（全部就绪）** |
 | `benchmarks/regress_owasp_rules.py` | A **15** / B 新增 **0** / 合计 **1,355**（逐字一致） |

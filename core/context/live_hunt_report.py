@@ -233,7 +233,8 @@ def backfill_version_evidence(records: list[dict], *,
         stats["checked"] += 1
         slug = str(r.get("slug") or "")
         entry = meta.get(slug) or {}
-        explicit_block = r.get("version_verified") is False
+        explicit_block = (r.get("version_verified") is False
+                          and not str(r.get("version_source") or "").strip())
         tag = str(r.get("latest_release_tag") or "").strip()
         source = "record" if tag else ""
         verified = version_verified(r)
@@ -727,11 +728,16 @@ def render_playbook(r: dict) -> str:
                   if r.get("patch_verified")
                   else "manual patch required (no verified patch in this pack)")
     blocker = "" if v_ok else f"\n> {VERSION_BLOCKER}\n"
-    version_line = (
-        f"> 版本核验：已确认（latest_release_tag：{v_tag or version}）"
-        if v_ok else
-        f"> 版本核验：**未确认**（current: {version}）→ 禁止外发，"
-        f"先按 Step 0 核对正式版 tag")
+    if v_ok and v_tag:
+        version_line = f"> 版本核验：已确认（latest_release_tag：{v_tag}）"
+    elif v_ok and not is_unknown_version(version):
+        version_line = f"> 版本核验：已确认（version_evidence：{version}）"
+    elif v_ok:
+        # 显式人工确认但没留下 tag/证据：不把 unknown 写成"已确认"。
+        version_line = "> 版本核验：已确认（人工标注，未记录 tag）"
+    else:
+        version_line = (f"> 版本核验：**未确认**（current: {version}）→ 禁止外发，"
+                        f"先按 Step 0 核对正式版 tag")
     return f"""# 傻瓜式三步交单手册（{r.get('repo', '')} / {r.get('category', '')}）
 {blocker}
 > 模板版本：{TEMPLATE_VERSION} ｜ 事实源：live_hunt.json
@@ -922,6 +928,9 @@ def write_outputs(records: list[dict], report_path: Path,
         # M497：只读价值档位（不参与 A/B 分板）。
         r["value_tier"] = value_tier(r)
         r["value_score"] = value_assessment(r)["score"]
+        # M495：结构化字段落 JSON（机器事实源），供下游与人工复核直接消费。
+        r["reachability_status"] = reachability(r)["status"]
+        r["ai_used_stage"] = _ai_used_stage(r)
         if r["patch_verified"]:
             for name in ("fix.patch", "ADVISORY.md"):
                 if (src_pack / name).is_file():

@@ -114,6 +114,9 @@ def _base_record(repo: Path, slug: str, rc: dict, head: dict,
         # M495：入口类型（http / mcp_tool）。历史 JSON 没有该字段时保持空串，
         # 渲染层按 uncertain 处理 —— 不猜"HTTP API"。
         "entry_kind": str(rc.get("entry_kind") or ""),
+        # M495：结构化可达性三态；空串 = 由渲染层按 entry_kind 推导
+        # （summary 阶段会落成具体值），不在这里冒充已验证。
+        "reachability_status": str(rc.get("reachability_status") or ""),
         "head_sha": head.get("head_sha", ""),
         "head_commit_date": head.get("head_commit_date", ""),
         "head_age_days": head.get("head_age_days", 999999.0),

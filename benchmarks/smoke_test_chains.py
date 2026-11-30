@@ -16082,6 +16082,31 @@ _M495_BF_STATS2 = _lhr360.backfill_version_evidence(
 check("M495：tag 存在但代码不在 tag 内 → version_verified=false",
       (_M495_BF2.get("version_verified"), _M495_BF_STATS2["unverified"]),
       (False, 1))
+# 结构化字段必须落 JSON（机器事实源），不能只活在渲染函数里。
+_M495_OUT = Path(_ws_mkdtemp("smoke_m495_out_"))
+_lhr360.write_outputs([_m495_rec(entry_kind="mcp_tool",
+                                 unit="QueryRecords.execute")],
+                      _M495_OUT / "r.md", _M495_OUT / "r.json",
+                      _M495_OUT / "packs")
+_M495_JSON = _json360.loads(
+    (_M495_OUT / "r.json").read_text(encoding="utf-8"))
+_M495_REC0 = _M495_JSON["records"][0]
+check("M495：结构化字段落 JSON（reachability_status + ai_used_stage）",
+      (_M495_REC0.get("reachability_status"),
+       _M495_REC0.get("ai_used_stage")),
+      ("static_route_only", "static_candidate_screening, draft_writing"))
+check("M495：JSON 版本门禁分账与 A 板一致",
+      (_M495_JSON["summary"]["version_unverified"],
+       _M495_JSON["summary"]["board_a"]), (1, 1))
+check("M495：人工确认无 tag 时不把 unknown 写成已确认",
+      ("人工标注" in _lhr360.render_playbook(_m495_rec(version_verified=True)),
+       "已确认（latest_release_tag：unknown"
+       in _lhr360.render_playbook(_m495_rec(version_verified=True))),
+      (True, False))
+_M495_BF3 = _m495_rec(version_verified=False, version_source="unknown")
+_lhr360.backfill_version_evidence([_M495_BF3], metadata_path=_M495_META)
+check("M495：工具回填的 unverified 可在元数据补齐后重评",
+      _M495_BF3.get("version_verified"), True)
 
 # --- M496：cases.json 单一事实源 + finding_events 追加读写 ---
 _M496_DATA = _bcp360.load_cases()
