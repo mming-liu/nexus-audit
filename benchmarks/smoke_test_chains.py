@@ -16425,6 +16425,201 @@ check("M501：旧 JSON 无 ai_policy 字段渲染不报错",
       bool(_lhr360.render_playbook(
           {**_m495_rec(category="sqli"), "ai_policy": None})), True)
 
+# --- [362] M503–M505：双态负对照 / A1 门控 / reachability 联动 ---
+print("\n[362] M503–M505：双态负对照验证器 / A1 门控 / reachability 联动")
+import sys as _sys362                                           # noqa: E402
+from core.sandbox.web_docker_verifier import (                  # noqa: E402
+    TwoStateVerifier as _TSV362, WebDockerVerifier as _WDV362,
+    STATUS_VERIFIED as _V362, STATUS_PATCH_INEFFECTIVE as _PI362,
+    STATUS_INCONCLUSIVE as _INC362, STATUS_SINGLE_STATE as _SS362,
+    STATUS_ENV_ERROR as _EE362, STATUS_SKIPPED_NON_A1 as _SN362,
+    attach_verification as _attach362,
+    default_llm_poc_generator as _pocgen362,
+)
+from tools.finding_events import read_events as _read_events362  # noqa: E402
+
+_M503 = Path(_ws_mkdtemp("smoke_m503_"))
+_M503_EVID = _M503 / "evidence"
+_M503_EVENTS = _M503 / "events.jsonl"
+_M503_TEST = "test_security.py"
+_M503_TEST_SRC = (
+    "from impl import can_delete\n"
+    "assert not can_delete(1001, 2002), 'IDOR: attacker deleted owner resource'\n"
+)
+
+
+def _m503_state(name: str, impl: str, test_src: str = _M503_TEST_SRC) -> Path:
+    d = _M503 / name
+    d.mkdir(parents=True, exist_ok=True)
+    (d / _M503_TEST).write_text(test_src, encoding="utf-8")
+    (d / "impl.py").write_text(impl, encoding="utf-8")
+    return d
+
+
+_M503_PRE = _m503_state("pre", "def can_delete(owner, actor):\n    return True\n")
+_M503_POST = _m503_state("post", "def can_delete(owner, actor):\n"
+                                 "    return owner == actor\n")
+_M503_FAIL = _m503_state("always_fail", "", "raise SystemExit(1)\n")
+_M503_PASS = _m503_state("always_pass", "", "raise SystemExit(0)\n")
+_M503_SINGLE = _m503_state("single", "def can_delete(o, a):\n    return True\n")
+_M503_MISSING_TEST = _M503 / "missing_test"
+_M503_MISSING_TEST.mkdir(parents=True, exist_ok=True)
+_M503_CMD = [_sys362.executable, _M503_TEST]
+_M503_PATCH = ("--- a/impl.py\n+++ b/impl.py\n"
+               "-    return True\n+    return owner == actor\n")
+
+_M503_VERIFIER = _TSV362(evidence_dir=_M503_EVID,
+                         events_path=_M503_EVENTS)
+_M503_OK = _M503_VERIFIER.verify(
+    finding_key="acme/app|authz|delete", pre_patch_dir=_M503_PRE,
+    post_patch_dir=_M503_POST, test_file=_M503_TEST,
+    test_command=_M503_CMD, value_tier="A1", patch_diff=_M503_PATCH)
+check("M503：pre FAIL + post PASS → verified / verified=True",
+      (_M503_OK.verification_status, _M503_OK.verified,
+       _M503_OK.pre_patch, _M503_OK.post_patch), (_V362, True, "FAIL", "PASS"))
+check("M503：双态退出码落结构化结果",
+      (_M503_OK.pre_patch_exit_code, _M503_OK.post_patch_exit_code), (1, 0))
+_M503_EV = Path(_M503_OK.evidence_path)
+check("M503：结构化证据落盘", _M503_EV.is_file(), True)
+_M503_EVD = _json360.loads(_M503_EV.read_text(encoding="utf-8"))
+check("M503：证据字段齐全（finding_key/退出码/sha/命令/耗时/状态）",
+      all(k in _M503_EVD for k in
+          ("finding_key", "pre_patch_exit_code", "post_patch_exit_code",
+           "patch_diff_sha256", "test_command", "duration_ms",
+           "verification_status")), True)
+check("M503：patch_diff_sha256 是 64 位 sha256",
+      (len(_M503_OK.patch_diff_sha256), bool(_M503_EVD["patch_diff_sha256"])),
+      (64, True))
+check("M503：审计事件 actor=verifier 且写 verified",
+      [_e362.get("actor") for _e362 in _read_events362(_M503_EVENTS)][-1:]
+      + [_e362.get("to_status")
+         for _e362 in _read_events362(_M503_EVENTS)][-1:],
+      ["verifier", _V362])
+
+_M503_BAD = _M503_VERIFIER.verify(
+    finding_key="k|authz|x", pre_patch_dir=_M503_FAIL,
+    post_patch_dir=_M503_FAIL, test_file=_M503_TEST,
+    test_command=_M503_CMD, value_tier="A1")
+check("M503：补丁前后皆 FAIL → patch_ineffective / verified=False",
+      (_M503_BAD.verification_status, _M503_BAD.verified),
+      (_PI362, False))
+_M503_EASY = _M503_VERIFIER.verify(
+    finding_key="k|authz|y", pre_patch_dir=_M503_PASS,
+    post_patch_dir=_M503_PASS, test_file=_M503_TEST,
+    test_command=_M503_CMD, value_tier="A1")
+check("M503：补丁前后皆 PASS（空/恒通测试）→ inconclusive",
+      (_M503_EASY.verification_status, _M503_EASY.verified),
+      (_INC362, False))
+_M503_SINGLE_R = _M503_VERIFIER.verify(
+    finding_key="k|authz|z", pre_patch_dir=_M503_SINGLE,
+    post_patch_dir=None, test_file=_M503_TEST,
+    test_command=_M503_CMD, value_tier="A1")
+check("M503：缺 post_patch 单态调用 → unverified_single_state",
+      (_M503_SINGLE_R.verification_status, _M503_SINGLE_R.verified),
+      (_SS362, False))
+
+
+class _M503RecExec:
+    def __init__(self):
+        self.calls = []
+
+    def run(self, cmd, timeout=120, cwd=None):
+        self.calls.append((list(cmd), cwd))
+        return 1, ""
+
+
+_M503_STUB = _m503_state(
+    "stub", "def simulate_delete(rid, user):\n    return {'ok': True}\n",
+    "from impl import simulate_delete\n"
+    "def test_ok():\n"
+    "    assert simulate_delete(1, {})['ok']\n")
+_M503_REC = _M503RecExec()
+_M503_STUB_R = _TSV362(executor=_M503_REC, evidence_dir=_M503_EVID,
+                       events_path=_M503_EVENTS).verify(
+    finding_key="k|authz|stub", pre_patch_dir=_M503_STUB,
+    post_patch_dir=_M503_STUB, test_file=_M503_TEST,
+    value_tier="A1")
+check("M503：检出假桩 → unverified_single_state 且 0 执行",
+      (_M503_STUB_R.verification_status, _M503_STUB_R.stub_detected,
+       len(_M503_REC.calls)), (_SS362, True, 0))
+_M503_REC2 = _M503RecExec()
+_M503_A2 = _TSV362(executor=_M503_REC2, evidence_dir=_M503_EVID,
+                   events_path=_M503_EVENTS).verify(
+    finding_key="k|authz|a2", pre_patch_dir=_M503_PRE,
+    post_patch_dir=_M503_POST, test_file=_M503_TEST,
+    value_tier="A2")
+check("M504：A2 门控 → skipped_non_a1 且 0 执行",
+      (_M503_A2.verification_status, len(_M503_REC2.calls)),
+      (_SN362, 0))
+_M503_REC3 = _M503RecExec()
+_M503_A3 = _TSV362(executor=_M503_REC3, evidence_dir=_M503_EVID,
+                   events_path=_M503_EVENTS).verify(
+    finding_key="k|authz|a3", pre_patch_dir=_M503_PRE,
+    post_patch_dir=_M503_POST, test_file=_M503_TEST,
+    value_tier="A3")
+check("M504：A3 门控 → skipped_non_a1 且 0 执行",
+      (_M503_A3.verification_status, len(_M503_REC3.calls)),
+      (_SN362, 0))
+_M503_REC4 = _M503RecExec()
+_M503_BOARD_B = _m495_rec(category="sqli", has_security_md=True,
+                          unit="Ctl.b", status="UNKNOWN")
+_M503_B_R = _TSV362(executor=_M503_REC4, evidence_dir=_M503_EVID,
+                    events_path=_M503_EVENTS).verify(
+    finding_key="k|sqli|b", pre_patch_dir=_M503_PRE,
+    post_patch_dir=_M503_POST, test_file=_M503_TEST,
+    record=_M503_BOARD_B)
+check("M504：B 板记录（类目本可判 A1）→ skipped_non_a1 且 0 执行",
+      (_M503_B_R.verification_status, len(_M503_REC4.calls)),
+      (_SN362, 0))
+_M503_ENVERR = _TSV362(evidence_dir=_M503_EVID,
+                       events_path=_M503_EVENTS).verify(
+    finding_key="k|authz|env", pre_patch_dir=_M503_MISSING_TEST,
+    post_patch_dir=_M503_POST, test_file=_M503_TEST,
+    test_command=_M503_CMD, value_tier="A1")
+check("M503：缺测试文件 → env_error（不混入假通过）",
+      (_M503_ENVERR.verification_status, _M503_ENVERR.verified),
+      (_EE362, False))
+
+# M505：只有 verified + 证据摘要才升级 reachability；其余保持静态口径。
+_M503_REC_OK = _m495_rec(category="authz", unit="Ctl.delete",
+                         entry_kind="http")
+_attach362(_M503_REC_OK, _M503_OK)
+check("M505：verified 证据 → reachability_status=verified",
+      _lhr360.reachability(_M503_REC_OK)["status"], "verified")
+_M503_PB_OK = _lhr360.render_playbook(_M503_REC_OK)
+check("M505：Playbook 附双态摘要（FAIL -> PASS + patch sha）",
+      ("pre_patch: FAIL -> post_patch: PASS" in _M503_PB_OK
+       and _M503_OK.patch_diff_sha256 in _M503_PB_OK), True)
+_M503_REC_BAD = _m495_rec(category="authz", unit="Ctl.delete",
+                          entry_kind="http")
+_attach362(_M503_REC_BAD, _M503_BAD)
+check("M505：patch_ineffective 不升级（保持 static_route_only）",
+      _lhr360.reachability(_M503_REC_BAD)["status"], "static_route_only")
+_M503_REC_LIE = dict(_M503_REC_BAD, reachability_status="verified")
+check("M505：非 verified 结论压过显式 verified（降回静态）",
+      _lhr360.reachability(_M503_REC_LIE)["status"], "static_route_only")
+_M503_REC_NOEV = _m495_rec(category="authz", unit="Ctl.delete",
+                           entry_kind="http")
+_M503_REC_NOEV["verification_status"] = "verified"
+check("M505：verified 但缺证据摘要 → 不升级",
+      _lhr360.reachability(_M503_REC_NOEV)["status"], "static_route_only")
+_M503_LEGACY = _m495_rec(category="authz", unit="Ctl.delete",
+                         entry_kind="http")
+check("M505：旧记录无 verification 字段 → 静态口径不变",
+      _lhr360.reachability(_M503_LEGACY)["status"], "static_route_only")
+check("M505：旧记录 Playbook 可渲染且不带双态行",
+      "双态验证：" in _lhr360.render_playbook(_M503_LEGACY), False)
+
+_M503_TPL = _pocgen362(None)
+check("M503：离线模板不再内置 simulate_delete 假桩",
+      ("def simulate_delete" not in _M503_TPL
+       and 'return {"ok": True}' not in _M503_TPL), True)
+check("M503：离线模板显式 skip（不伪造复现）",
+      "pytest.skip" in _M503_TPL, True)
+_M503_COMPAT = _WDV362().verify_finding(None)
+check("M503：旧单态入口 → verified=False / sandbox_ran=False",
+      (_M503_COMPAT.verified, _M503_COMPAT.sandbox_ran), (False, False))
+
 check("M148：失败清单为空", len(FAILS), 0)
 
 print()

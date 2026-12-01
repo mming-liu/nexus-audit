@@ -112,25 +112,51 @@ def entry_kind(rec: dict) -> str:
     return ""
 
 
-def reachability(rec: dict) -> dict:
-    """M495：结构化可达性三态（只读推导，不写回 records）。
+def verification_evidence_ok(rec: dict) -> bool:
+    """M505：双态证据摘要是否成立（verified 的唯一放行条件）。
 
-    优先级：显式 `reachability_status` > 受控复现证据（runtime_verified /
-    poc_verified，且必须显式为 True）> 有入口面则 static_route_only >
-    无法分类则 uncertain。**任何推断都不会升级成 verified**：只做静态
-    定位的工具没有资格宣称动态可达。
+    要求 `verification_status == "verified"`，且摘要里
+    `pre_patch=FAIL -> post_patch=PASS` + 非空 `patch_diff_sha256`。
+    """
+    status = str(rec.get("verification_status") or "").strip().lower()
+    if status != "verified":
+        return False
+    ev = rec.get("verification_evidence")
+    if not isinstance(ev, dict):
+        return False
+    pre = str(ev.get("pre_patch") or "").strip().upper()
+    post = str(ev.get("post_patch") or "").strip().upper()
+    sha = str(ev.get("patch_diff_sha256") or "").strip()
+    return pre == "FAIL" and post == "PASS" and bool(sha)
+
+
+def reachability(rec: dict) -> dict:
+    """M495/M505：结构化可达性三态（只读推导，不写回 records）。
+
+    优先级：显式 `reachability_status` > 双态验证证据（M505）> 有入口面
+    则 static_route_only > 无法分类则 uncertain。
+
+    M505 收紧：**只有** `verification_status == "verified"` 且证据摘要
+    完整（pre=FAIL → post=PASS + patch sha256）才升级为 verified；
+    任何非 verified 的双态结论（patch_ineffective / inconclusive /
+    unverified_single_state / env_error / skipped_non_a1）都不会升级，
+    写入其中的显式 `reachability_status="verified"` 也会被降回静态口径。
     """
     raw = str(rec.get("reachability_status") or "").strip().lower()
+    v_present = bool(str(rec.get("verification_status") or "").strip())
+    v_ok = verification_evidence_ok(rec)
+    kind = entry_kind(rec)
     if raw in REACH_STATUSES:
         status = raw
-    elif (rec.get("runtime_verified") is True
-          or rec.get("poc_verified") is True):
+        if status == REACH_VERIFIED and v_present and not v_ok:
+            status = REACH_STATIC if kind else REACH_UNCERTAIN
+    elif v_ok:
         status = REACH_VERIFIED
-    elif entry_kind(rec):
+    elif kind:
         status = REACH_STATIC
     else:
         status = REACH_UNCERTAIN
-    return {"status": status, "entry_kind": entry_kind(rec)}
+    return {"status": status, "entry_kind": kind}
 
 
 def reachability_sentence(rec: dict) -> str:
@@ -153,9 +179,18 @@ def reachability_sentence(rec: dict) -> str:
         surface = f"the entry surface (`{unit}`)"
         where = "an unclassified entry surface"
     if info["status"] == REACH_VERIFIED:
-        return (f"Reachability status: verified in a controlled local "
-                f"reproduction. The affected code is located at {loc} "
-                f"({surface}).")
+        if verification_evidence_ok(rec):
+            ev = rec.get("verification_evidence") or {}
+            pre = str(ev.get("pre_patch") or "FAIL").upper()
+            post = str(ev.get("post_patch") or "PASS").upper()
+            sha = str(ev.get("patch_diff_sha256") or "")
+            return (f"Reachability status: verified by a two-state control "
+                    f"(pre_patch: {pre} -> post_patch: {post}; "
+                    f"patch_diff_sha256: {sha}). The affected code is "
+                    f"located at {loc} ({surface}).")
+        return (f"Reachability status: verified (explicitly recorded by a "
+                f"reviewer; no two-state evidence summary attached). The "
+                f"affected code is located at {loc} ({surface}).")
     if info["status"] == REACH_UNCERTAIN:
         return (f"Reachability status: uncertain. The affected code is "
                 f"statically located at {loc} ({surface}), but {where} could "
@@ -729,6 +764,18 @@ def render_playbook(r: dict) -> str:
         ai_policy_note = (
             "> [AI_POLICY: restricted — 该项目对 AI 报告有严格披露与复现要求，"
             "禁止未经 PoC 复现外发]\n")
+    verification_line = ""
+    v_status = str(r.get("verification_status") or "").strip().lower()
+    if v_status:
+        if verification_evidence_ok(r):
+            ev = r.get("verification_evidence") or {}
+            verification_line = (
+                f"> 双态验证：pre_patch: {str(ev.get('pre_patch')).upper()} -> "
+                f"post_patch: {str(ev.get('post_patch')).upper()} ｜ "
+                f"patch_diff_sha256=`{ev.get('patch_diff_sha256')}`")
+        else:
+            verification_line = (
+                f"> 双态验证：`{v_status}`（未通过双态负对照，禁止宣称可达）")
     cwe = meta["cwe"] or "CWE-000"
     display = meta["display"]
     title = (f"[{r.get('category', '').upper()}] "
@@ -759,6 +806,7 @@ def render_playbook(r: dict) -> str:
 {version_line}
 > 可达性：`{reach['status']}` ｜ entry_kind：`{reach['entry_kind'] or 'unknown'}`
 > AI 政策：`{ai_policy}`
+{f"{verification_line}{chr(10)}" if verification_line else ""}
 
 ## Step 0：发之前先过版本门禁
 

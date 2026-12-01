@@ -26,7 +26,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_EVENTS = ROOT / "benchmarks" / "results" / "finding_events.jsonl"
 FIELDS = ("ts", "finding_key", "from_status", "to_status", "actor", "note")
-ACTORS = ("human", "agent", "backfill", "system")
+ACTORS = ("human", "agent", "backfill", "verifier", "system")
 
 
 def _now_iso() -> str:
