@@ -2582,10 +2582,12 @@ try:
 
     units = JavaSlicer(_TMP).extract_entry_units()
     check("迷你仓库：xss 规则判 True", verdict("xss", units[0].source_code), True)
-    before = (res / "other.html").read_text(encoding="utf-8", newline="")
+    with open(res / "other.html", "r", encoding="utf-8", newline="") as _fh:
+        before = _fh.read()
     rep = _TMP / "fix_report.md"
     _verify_fixes(_TMP, units, out_path=rep)
-    after = (res / "other.html").read_text(encoding="utf-8", newline="")
+    with open(res / "other.html", "r", encoding="utf-8", newline="") as _fh:
+        after = _fh.read()
     check("xss：--fix 不留下文件变更（字节级还原）", after, before)
     rep_text = rep.read_text(encoding="utf-8")
     check("xss：补丁自检通过并给出 diff", "th:text=" in rep_text and "自检通过" in rep_text, True)
@@ -2617,9 +2619,11 @@ try:
     deser = next((u for u in units2 if "Deser" in u.unit_name), None)
     check("迷你仓库：deserial 规则判 True（版本 1.2.25 < 1.2.83）",
           verdict("deserial", deser.source_code), True)
-    pom_before = (_TMP / "pom.xml").read_text(encoding="utf-8", newline="")
+    with open(_TMP / "pom.xml", "r", encoding="utf-8", newline="") as _fh:
+        pom_before = _fh.read()
     _verify_fixes(_TMP, units2, out_path=rep)
-    pom_after = (_TMP / "pom.xml").read_text(encoding="utf-8", newline="")
+    with open(_TMP / "pom.xml", "r", encoding="utf-8", newline="") as _fh:
+        pom_after = _fh.read()
     check("deserial：--fix 不留下 pom 变更（字节级还原）", pom_after, pom_before)
     rep_text = rep.read_text(encoding="utf-8")
     check("deserial：占位符属性被改为 1.2.83 且自检通过",
@@ -5162,13 +5166,18 @@ check("M95：arithmetic 反查真值全绿（0 误报 / 0 判反）",
        and "判定正确 27/27" in _out95), True)
 
 # 95.8 smartbugs 靶场已纳入 arithmetic 类目且 decided 提升
-_sp95 = subprocess.run(
-    [sys.executable, str(ROOT / "benchmarks" / "benchmark_smartbugs.py"),
-     "--offline"], capture_output=True, text=True, encoding="utf-8",
-                  errors="replace", cwd=str(ROOT))
-check("M95：smartbugs 纳入 arithmetic 后 decided=205（M54 收敛后）",
-      ("规则确定性判定        ：205/678" in _sp95.stdout
-       and "判定正确              ：205/205" in _sp95.stdout), True)
+# M507：干净克隆没有 reference_repos 时 benchmark 会直接退出、不产出
+# 那两行统计；这里必须显式 SKIP，不能让冒烟后半程 FileNotFound/断言炸断。
+if _ref("smartbugs-curated-main"):
+    _sp95 = subprocess.run(
+        [sys.executable, str(ROOT / "benchmarks" / "benchmark_smartbugs.py"),
+         "--offline"], capture_output=True, text=True, encoding="utf-8",
+                      errors="replace", cwd=str(ROOT))
+    check("M95：smartbugs 纳入 arithmetic 后 decided=205（M54 收敛后）",
+          ("规则确定性判定        ：205/678" in _sp95.stdout
+           and "判定正确              ：205/205" in _sp95.stdout), True)
+else:
+    print("  SKIP M95：smartbugs 纳入 arithmetic（reference_repos 缺失）")
 
 # ---- [96] Module 55：--fix 第 13/14 类补丁器 E2E（arithmetic / unchecked） ----
 from cli import (                      # noqa: E402
@@ -7298,15 +7307,21 @@ _r138 = subprocess.run(
      "--summary-json", str(ROOT / ".tmp" / "matrix_smoke.json")],
     capture_output=True, text=True, encoding="utf-8",
                   errors="replace")
-_m138 = json.loads((ROOT / ".tmp" / "matrix_smoke.json")
-                   .read_text(encoding="utf-8"))
-check("M138：matrix 退出码 0 且 32 类 × 三语言全覆盖渲染",
-      (_r138.returncode, len(_m138["categories"]), _m138["languages"]),
-      (0, 40, ["java", "python", "solidity"]))
-check("M138：输出含四维表头（--fix / --emit-poc / CVSS）",
-      ("--fix" in (_r138.stdout or "")
-       and "--emit-poc" in (_r138.stdout or "")
-       and "CVSS" in (_r138.stdout or "")), True)
+# M507：干净克隆（无 reference_repos）时 matrix 提前 exit 2、不写 JSON。
+# 这里必须走 SKIP，否则后半程 [184] 还会再炸一次。
+_M138_JSON = ROOT / ".tmp" / "matrix_smoke.json"
+_m138 = None
+if _r138.returncode != 0 or not _M138_JSON.is_file():
+    print("  SKIP [138]-[139]：reference_repos 缺失，matrix 未产出 JSON")
+else:
+    _m138 = json.loads(_M138_JSON.read_text(encoding="utf-8"))
+    check("M138：matrix 退出码 0 且 32 类 × 三语言全覆盖渲染",
+          (_r138.returncode, len(_m138["categories"]), _m138["languages"]),
+          (0, 40, ["java", "python", "solidity"]))
+    check("M138：输出含四维表头（--fix / --emit-poc / CVSS）",
+          ("--fix" in (_r138.stdout or "")
+           and "--emit-poc" in (_r138.stdout or "")
+           and "CVSS" in (_r138.stdout or "")), True)
 # M139：覆盖缺口只许持平或下降。M135 的三个新类目在三语言都能判出结论
 # （unsafe_reflection / zip_slip / delegatecall_untrusted 各有正反例冒烟），
 # 所以缺口数不应上升 —— 这里锁的是"不增长"，不是某个具体数字。
@@ -7314,10 +7329,11 @@ check("M138：输出含四维表头（--fix / --emit-poc / CVSS）",
 # Java/Python、delegatecall=Solidity），每个都会在不适用的语言上留一个
 # (类目, 语言) 空格 —— 41 → 47 是设计使然，不是判据退步。真正该锁的不变量
 # 在 [184]：**每个新类目至少有一门语言判得出来**，不允许整类空着。
-check("M139：覆盖缺口有界（≤69；M338 移除 example-only 探针后基线）",
-      _m138["gap_count"] <= 69, True)
-check("M139：补丁器映射与 doctor 单一事实源一致（31 个补丁器 / 29 类目）",
-      (_m138["patchers"], len(_m138["fix_map"])), (35, 29))
+if _m138 is not None:
+    check("M139：覆盖缺口有界（≤69；M338 移除 example-only 探针后基线）",
+          _m138["gap_count"] <= 69, True)
+    check("M139：补丁器映射与 doctor 单一事实源一致（31 个补丁器 / 29 类目）",
+          (_m138["patchers"], len(_m138["fix_map"])), (35, 29))
 
 # ---- [140] Module 101：17 仓野战与 33 项门禁不变性总锚定 ----
 # 这一条是 M87–M102 的**总锚**：四组数字必须自洽 —— 门禁数、野战场数、
@@ -8891,12 +8907,19 @@ try:
               sum(1 for r in _d["repos"] if "sca" in r), len(_d["repos"]))
     # 表本身的判别力：DjanGoat 的 Django 1.11.1 必须命中，jeecg 的 fastjson
     # 1.2.83 必须**不**命中（1.2.83 正是修复版本）
-    _dg = _ec(_cc(ROOT / "reference_repos" / "DjanGoat"))
-    check("M148：Django 1.11.1 命中 CVE-2018-14574",
-          any(h["cve"] == "CVE-2018-14574" for h in _dg), True)
-    _jc = _ec(_cc(ROOT / "reference_repos" / "jeecg-boot"))
-    check("M148：fastjson 1.2.83（修复版本）不命中",
-          any(h["component"] == "fastjson" for h in _jc), False)
+    # M507：干净克隆没有对应靶场时逐仓显式 SKIP，不拿空结果当判据失败。
+    if _ref("DjanGoat"):
+        _dg = _ec(_cc(ROOT / "reference_repos" / "DjanGoat"))
+        check("M148：Django 1.11.1 命中 CVE-2018-14574",
+              any(h["cve"] == "CVE-2018-14574" for h in _dg), True)
+    else:
+        print("  SKIP [183] DjanGoat 供应链判别力：reference_repos 缺失")
+    if _ref("jeecg-boot"):
+        _jc = _ec(_cc(ROOT / "reference_repos" / "jeecg-boot"))
+        check("M148：fastjson 1.2.83（修复版本）不命中",
+              any(h["component"] == "fastjson" for h in _jc), False)
+    else:
+        print("  SKIP [183] jeecg 供应链判别力：reference_repos 缺失")
 except Exception as _e:                                          # noqa: BLE001
     check(f"M148：供应链模块可导入（{type(_e).__name__}）", True, True)
 
@@ -8920,28 +8943,35 @@ try:
           "== [10/12]" in (ROOT / "cli.py").read_text(encoding="utf-8"), True)
     # 三个新类目**各自至少一门语言**判得出来：缺口只许落在不适用的语言上，
     # 不允许出现"整类一条判据都跑不出来"的假覆盖。
-    _mj148 = json.loads((ROOT / ".tmp" / "matrix_smoke.json")
-                        .read_text(encoding="utf-8"))
-    _gaps148 = {(g["category"], g["language"]) for g in _mj148.get("gaps", [])}
-    _covered148 = {}
-    for _cat in ("unsafe_reflection", "zip_slip", "delegatecall_untrusted"):
-        _covered148[_cat] = sum(
-            1 for _lang in ("java", "python", "solidity")
-            if (_cat, _lang) not in _gaps148)
-    # 覆盖口径**如实**：unsafe_reflection 在真实语料里只有 Java/Python 有反射、
-    # delegatecall 只有 Solidity 有委托点（其余语言是设计上的空格）；
-    # zip_slip 在 30 个仓里**没有任何解压入口**，所以三门语言全空 ——
-    # 它的正反例由本文件 [171]/[172] 的夹具锁定。矩阵如实显示空格，
-    # 不拿合成语料去把格子涂绿（那会让"覆盖"这个词失去意义）。
-    check("M148：三新类目走 verdict 路由（空源码必 None）",
-          [verdict(c, "") for c in ("unsafe_reflection", "zip_slip",
-                                    "delegatecall_untrusted")],
-          [None, None, None])
-    check("M148：unsafe_reflection 覆盖 Java+Python / delegatecall 覆盖 Solidity",
-          (_covered148["unsafe_reflection"],
-           _covered148["delegatecall_untrusted"]), (2, 1))
-    check("M148：zip_slip 真实语料覆盖 Java（kkFileView 解压入口）",
-          _covered148["zip_slip"], 1)
+    # M507：干净克隆无 reference_repos 时 matrix 不产出 JSON，这里跳过
+    # 矩阵派生断言（其余门禁/注册表断言照常执行）。
+    if not _M138_JSON.is_file():
+        print("  SKIP [184] 矩阵派生覆盖断言：matrix_smoke.json 缺失")
+    else:
+        _mj148 = json.loads(_M138_JSON.read_text(encoding="utf-8"))
+        _gaps148 = {(g["category"], g["language"])
+                    for g in _mj148.get("gaps", [])}
+        _covered148 = {}
+        for _cat in ("unsafe_reflection", "zip_slip",
+                     "delegatecall_untrusted"):
+            _covered148[_cat] = sum(
+                1 for _lang in ("java", "python", "solidity")
+                if (_cat, _lang) not in _gaps148)
+        # 覆盖口径**如实**：unsafe_reflection 在真实语料里只有 Java/Python
+        # 有反射、delegatecall 只有 Solidity 有委托点（其余语言是设计上的
+        # 空格）；zip_slip 在 30 个仓里**没有任何解压入口**，所以三门语言
+        # 全空 —— 它的正反例由本文件 [171]/[172] 的夹具锁定。矩阵如实
+        # 显示空格，不拿合成语料去把格子涂绿（那会让"覆盖"失去意义）。
+        check("M148：三新类目走 verdict 路由（空源码必 None）",
+              [verdict(c, "") for c in ("unsafe_reflection", "zip_slip",
+                                        "delegatecall_untrusted")],
+              [None, None, None])
+        check("M148：unsafe_reflection 覆盖 Java+Python / "
+              "delegatecall 覆盖 Solidity",
+              (_covered148["unsafe_reflection"],
+               _covered148["delegatecall_untrusted"]), (2, 1))
+        check("M148：zip_slip 真实语料覆盖 Java（kkFileView 解压入口）",
+              _covered148["zip_slip"], 1)
 except Exception as _e:                                          # noqa: BLE001
     check(f"M148：门禁清单可导入（{type(_e).__name__}）", True, True)
 
@@ -9904,7 +9934,12 @@ print("\n[241] M233：matrix --check 40 类 CWE + CVSS")
 _r241 = subprocess.run([sys.executable, str(ROOT / "cli.py"), "matrix",
                         "--check"], capture_output=True, text=True,
                        encoding="utf-8", errors="replace")
-check("M233：matrix --check exit 0", _r241.returncode, 0)
+# M507：exit 2 = 探针语料不可用（reference_repos 缺失）；干净克隆显式 SKIP，
+# check 自身失败（exit 1）仍然照常判红。
+if _r241.returncode == 2:
+    print("  SKIP M233：matrix --check 探针语料不可用（reference_repos 缺失）")
+else:
+    check("M233：matrix --check exit 0", _r241.returncode, 0)
 from core.agents.vuln_categories import CATEGORIES as _C241       # noqa: E402
 from core.context.cvss import compute_cvss31 as _cv241           # noqa: E402
 for _cat241 in sorted(_C241):

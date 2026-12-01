@@ -882,11 +882,17 @@ def _write_html(args, entries: list[dict], repo: Path) -> None:
 
 def _sarif_rel(file_path: str, repo: Path) -> str:
     """SARIF 的 artifactLocation.uri 必须是**仓库相对路径**（GitHub 按仓库
-    相对路径索引文件），对不上时退回 POSIX 绝对路径并保留可读性。"""
+    相对路径索引文件），对不上时退回 POSIX 绝对路径并保留可读性。
+
+    M507：先把反斜杠显式换成 `/` 再交给 Path —— Linux 的 PosixPath
+    不把反斜杠当分隔符，`Path(r"src\\a.java").as_posix()` 会原样保留，
+    同一份输入在 Windows 与 Linux 会得到两个不同 URI。
+    """
+    raw = str(file_path or ".").replace("\\", "/")
     try:
-        return Path(file_path).resolve().relative_to(Path(repo).resolve()).as_posix()
+        return Path(raw).resolve().relative_to(Path(repo).resolve()).as_posix()
     except (ValueError, OSError):
-        return Path(file_path).as_posix()
+        return Path(raw).as_posix()
 
 
 def build_sarif(entries: list[dict], repo: str | Path = ".") -> dict:
@@ -2331,7 +2337,11 @@ def _fastjson_pom_patches(repo: Path) -> list[tuple[Path, str, str]]:
         if pom in seen or "target" in pom.parts:
             continue
         try:
-            text = pom.read_text(encoding="utf-8", errors="replace", newline="")
+            # M507：read_text 的 newline 参数是 Python 3.13 才新增的；
+            # Linux 服务器 / CI 默认 3.11/3.12 会直接 TypeError。用 open() 兜底。
+            with open(pom, "r", encoding="utf-8", errors="replace",
+                      newline="") as fh:
+                text = fh.read()
         except OSError:
             continue
         if "<artifactId>fastjson</artifactId>" not in text:

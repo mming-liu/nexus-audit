@@ -24,7 +24,10 @@ def canonical() -> dict:
         s = r.get("summary") or {}
         roots = sorted(
             [rc.get("category", ""), rc.get("representative", ""),
-             Path(rc.get("file", "")).name, int(rc.get("line") or 0)]
+             # M507：Linux 的 Path("a\\b.py").name 不会按反斜杠切分，
+             # 会让同一份 wild_hunt.json 在 Windows/Linux 算出不同 digest。
+             str(rc.get("file", "")).replace("\\", "/").rsplit("/", 1)[-1],
+             int(rc.get("line") or 0)]
             for rc in s.get("root_causes", []))
         repos.append([r["name"], int(s.get("total_units") or 0), roots])
     c = json.loads(CLU.read_text(encoding="utf-8")) if CLU.exists() else {}
