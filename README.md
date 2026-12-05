@@ -15,6 +15,36 @@ verdict 路由全覆盖 / 缓存指纹算法稳定 / 35 类补丁器就位 / PoC
 > 野战口径（`benchmarks/results/wild_hunt.json`）：**50 个真实开源仓库 /
 > 15,800 个入口 / 208 个独立根因 / 126 个跨仓簇（15 个多仓共现）**。
 
+## v1.5.41 干净克隆双平台（M509 → M512）
+
+目标是**零真实开源仓、零工作区污染**：在 Linux / Windows 上 `git clone` 一把
+`python benchmarks/smoke_test_chains.py` 全绿，跑完 `git status` 一个字节都不变。
+
+- **M509 跨平台崩溃与污染面**：
+  - `live_hunt_report._cached_tag_for()` 的目录探测包 `except OSError`：受限目录
+    （Linux CI 的 `/root`、只读挂载）抛 `PermissionError` 时版本回填直接当"没有证据"，
+    不再把整份报告打死。
+  - `daily_hunt.run(cache_root=...)` 可注入缓存根：`--evict-cache` 冒烟改跑临时目录，
+    不再 rmtree 仓库真实的 `.cache/upstream`（删不掉就留 ACL 垃圾、二次运行撞
+    `FileExistsError`）。
+  - `probe_m52_fallback.py` 新增 `--out PATH`（`--json` 为兼容别名），且缺少
+    `reference_repos` 时**不写盘**；冒烟一律传临时路径，绝不覆写已追踪的
+    `benchmarks/results/probe_m52.json`。
+  - `.tmp/` 进 `.gitignore` —— 此前只写在本机 `.git/info/exclude`，干净克隆跑一遍
+    冒烟就多一个未追踪目录。
+- **M510 冒烟分层**：Tier 1（`smoke_test_chains.py`，零真实仓）/ Tier 2
+  （`smoke_repos_suite.py`，真实仓集成）。旧的"运行期按标签正则跳过"整段删除，
+  被误关的纯内存断言（M21 `msg.sender.transfer`、M23 `@RequiresPermissions`、
+  M24 关键字实参、迷你 XSS/deserial 等）重新真正执行。
+- **M510 解耦三处绑死活报告的断言**：M120 CVSS 从**同一个评分器**现算（GHSA /
+  SARIF / HTML 三面同源对账，不再写死 6.5）；M154 目录数改为"有根因的战场数"派生
+  （空目录不进 Git，干净克隆只剩 27 个是正常的）；M270 活报告只做**自洽**对账 +
+  临时夹具同源渲染，不再假设 `benchmarks/results/daily_hunt.json` 存在（它在
+  `.gitignore` 里）。
+- **M511 仓库卫生**：删除误入仓的 `ecommerce-plan/`；104 份阶段报告归档到
+  `docs/stage_reports/`（根目录只留 README 与核心活报告）；`daily_hunt` 里
+  `ai_policy` 缺失/空串统一归一化为 `unknown`。
+
 ## v1.2 双模式（M267 → M280）
 
 - **活水首杀**：`python cli.py live-hunt owner/repo` —— 拉远端默认分支 HEAD →
@@ -311,7 +341,8 @@ nexus-audit/
 | `benchmarks/run_all.py` | 一键跑全部离线门禁，输出 Markdown 计分板 |
 | `benchmarks/export_disputes.py` | 争议登记核对：每条口径分歧的证据必须逐字对上源码 |
 | `benchmarks/check_stability.py` | 判定稳定性复测：同一输入连问 N 次，测抖动率 |
-| `benchmarks/smoke_test_chains.py` | 判据链路断言 `[1]`-`[170]`（不调模型，秒级） |
+| `benchmarks/smoke_test_chains.py` | Tier 1 判据链路断言（零真实仓依赖，不调模型，秒级） |
+| `benchmarks/smoke_repos_suite.py` | Tier 2 真实开源仓集成断言（缺仓逐组 SKIP，pre-push 按目录存在与否调用） |
 | `benchmarks/ab_votes.py` | 采样策略一致性 A/B：两种策略各跑 2 轮，比两轮之间的翻转数 |
 | `benchmarks/offline_baseline.py` | 对照组：纯 sink 关键词匹配 |
 
@@ -429,9 +460,22 @@ python benchmarks/benchmark_vulpy.py --strict
 （含第 68 项确定性重现与跨仓聚类对账）。CI 上没有靶场仓库，因此全量 strict 由本地钩子承担
 （见 `.githooks/pre-push`）。
 
+### 冒烟分层（M510 / v1.5.41）
+
+| 层 | 入口 | 依赖 | 判据 |
+|---|---|---|---|
+| Tier 1 | `benchmarks/smoke_test_chains.py` | **零** `reference_repos/` | 干净克隆一把全绿：0 FAIL / 0 SKIP，`--strict-offline` 收尾校验"未探测靶场 + 断言数 == 离线基线" |
+| Tier 2 | `benchmarks/smoke_repos_suite.py` | 本机真实开源仓 | 逐仓守卫：缺哪个仓就 SKIP 哪个；有仓跑挂才 FAIL |
+
+拆分前，Tier 1 用"50 仓注册表齐全度 + 标签正则"在运行期猜哪些断言该跳过 ——
+干净克隆里 301 条断言被静默 SKIP（绿是"没跑"的绿），M21/M23/M24 这类纯内存
+断言也被一起误关（M24 的关键字实参断言因此腐坏了两个版本没人发现）。
+现在分层是**结构性**的：Tier 1 源码里没有任何 `reference_repos` 路径。
+
 规则层现状：**40 类判据入口**（`rule_detectors.verdict()` 统一路由，空源码必须
 退 None）+ **35 类确定性补丁器**（命中→补丁→重切片→规则翻 False→finally 字节级
-还原的自检闭环，`--fix` 触发）。冒烟断言 `[1]`-`[250]`（1,503 项），秒级不调模型。
+还原的自检闭环，`--fix` 触发）。Tier 1 断言 2,187 项、Tier 2 在本机 10 仓时
+54 项（50 仓齐全时更多），秒级不调模型。
 
 第四层另有 **PoC Harness 合成器**（`--emit-poc`）：把"规则层已判 True 的那条"
 翻译成离线可跑的验证骨架 —— Solidity Foundry `.t.sol` / Python pytest /

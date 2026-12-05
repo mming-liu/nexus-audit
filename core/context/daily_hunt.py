@@ -47,6 +47,16 @@ def _now() -> str:
     return time.strftime(_TIME_FMT)
 
 
+def _norm_ai_policy(value) -> str:
+    """M511：ai_policy 归一化 —— 缺失 / None / 空白一律记 unknown。
+
+    侦察器缓存与本地 AI_POLICY.md 回填都可能写回空串；报告侧要能区分
+    “查过、确实没有策略文件”（unknown）与“这个字段丢了”（全空白）。
+    """
+    text = str(value or "").strip()
+    return text or target_scout.AI_POLICY_UNKNOWN
+
+
 def parse_scanned_at(value) -> datetime | None:
     """解析账本 last_scanned_at（本地时间；容忍 ISO 8601 与空格分隔写法）。"""
     text = str(value or "").strip()
@@ -423,15 +433,24 @@ def _force_rmtree(path: Path) -> bool:
 
 
 def _evict(slug: str, evicted: list[str],
-           evict_skipped: list[str] | None = None) -> bool:
+           evict_skipped: list[str] | None = None,
+           cache_root: Path | str | None = None) -> bool:
     """删掉 .cache/upstream/<repo>，只留报告与账本；拒绝越界路径。
 
     M401：删除失败（safe-delete 阈值 / ACL / 只读文件）一律安全返回 False，
     并把 slug 记进 `evict_skipped`，绝不中断报告与账本落盘。
+    M509：`cache_root` 可注入 —— 冒烟测试必须跑在临时缓存根里，不能把
+    仓库真实的 .cache/upstream 当试验场（删不掉就留一堆受限 ACL 目录）。
     """
-    root = upstream_sync.CACHE_ROOT.resolve()
-    target = (root / upstream_sync.safe_dirname(slug)).resolve()
-    if target.parent != root or not target.is_dir():
+    root = (Path(cache_root) if cache_root
+            else upstream_sync.CACHE_ROOT).resolve()
+    # M509：目录探测同样可能抛 PermissionError（受限 ACL / 只读挂载），
+    # 探测失败就当作"没有可焚目录"，绝不把异常漏进 run() 的收尾阶段。
+    try:
+        target = (root / upstream_sync.safe_dirname(slug)).resolve()
+        if target.parent != root or not target.is_dir():
+            return False
+    except OSError:
         return False
     try:
         removed = _force_rmtree(target)
@@ -590,9 +609,14 @@ def run(*, languages=("java", "python", "solidity"), days: int = 14,
         min_units: int = 8,
         recent_boost: bool = True,
         runs_dir: Path | str | None = None,
+        cache_root: Path | str | None = None,
         scout_fn=None, sync_fn=None, dedup_fn=None,
         repos: list[str] | None = None) -> dict:
-    """M286 主流程；scout_fn / sync_fn 可注入（冒烟测试不联网）。"""
+    """M286 主流程；scout_fn / sync_fn 可注入（冒烟测试不联网）。
+
+    M509：`cache_root` 可注入缓存根。默认仍是 `.cache/upstream`；冒烟测试
+    传临时目录，保证「即扫即焚」跑在沙箱里而不是仓库真实缓存上。
+    """
     started = _now()
     state_path = Path(state_path) if state_path else DEFAULT_STATE
     report = Path(report) if report else DEFAULT_REPORT
@@ -600,6 +624,8 @@ def run(*, languages=("java", "python", "solidity"), days: int = 14,
     packs_dir = Path(packs_dir) if packs_dir else DEFAULT_PACKS
     scout_fn = scout_fn or target_scout.scout_daily
     sync_fn = sync_fn or upstream_sync.sync_repo
+    cache_root = (Path(cache_root) if cache_root
+                  else upstream_sync.CACHE_ROOT)
     lang_list = [str(x) for x in languages if str(x).strip()]
     cooldown_days = max(0, int(cooldown_days or 0))
 
@@ -704,9 +730,12 @@ def run(*, languages=("java", "python", "solidity"), days: int = 14,
                 continue
         try:
             if offline:
-                cached = (upstream_sync.CACHE_ROOT /
-                          upstream_sync.safe_dirname(slug))
-                if not cached.is_dir():
+                cached = cache_root / upstream_sync.safe_dirname(slug)
+                try:
+                    cached_ok = cached.is_dir()
+                except OSError:                       # M509：受限目录不炸
+                    cached_ok = False
+                if not cached_ok:
                     ledger.append({"slug": slug, "result": "SKIPPED",
                                    "reason": "offline_no_cache"})
                     continue
@@ -729,6 +758,10 @@ def run(*, languages=("java", "python", "solidity"), days: int = 14,
             # 下一轮 target_scout 直接复用。
             meta = {k: item.get(k) for k in target_scout.META_FIELDS
                     if item.get(k) is not None}
+            # M511：ai_policy 缺失 / 空串统一归一化为 unknown。旧账本里
+            # 出现过整列空白（侦察缓存写回 None），报告侧读到的就是空字段，
+            # 无法区分"没查过"与"查过但没策略文件"。
+            meta["ai_policy"] = _norm_ai_policy(meta.get("ai_policy"))
             try:
                 local_meta = target_scout.backfill_meta_from_repo(
                     repo, slug,
@@ -746,8 +779,11 @@ def run(*, languages=("java", "python", "solidity"), days: int = 14,
                                dedup_fn=dedup_fn, repo_timeout=repo_timeout,
                                recent_boost=recent_boost)
             # M499：元数据挂到本轮记录上（M501 的 signal/分档直接消费）。
+            # M511：A/B 记录的 ai_policy 也统一归一化 —— 侦察缓存里出现过
+            # 空串，apply_meta_to_item 只跳过 None，空串会原样落到记录上。
             for _rec in res.get("records") or []:
                 target_scout.apply_meta_to_item(_rec, meta)
+                _rec["ai_policy"] = _norm_ai_policy(_rec.get("ai_policy"))
             if res["skipped_unchanged"]:
                 state["repos"][slug] = res["entry"]
                 ledger.append({"slug": slug, "result": "SKIPPED",
@@ -815,7 +851,8 @@ def run(*, languages=("java", "python", "solidity"), days: int = 14,
                            "new_roots": len(new),
                            "fresh_total": res["entry"].get("fresh_total", 0),
                            "has_security_md": meta.get("has_security_md"),
-                           "ai_policy": meta.get("ai_policy")})
+                           "ai_policy": _norm_ai_policy(
+                               meta.get("ai_policy"))})
         except Exception as e:                                # noqa: BLE001
             reason = f"{type(e).__name__}: {e}"[:300]
             # M405：超时/异常同样入账（last_failed_at），避免下一轮再卡 300s。
@@ -829,7 +866,8 @@ def run(*, languages=("java", "python", "solidity"), days: int = 14,
             # M401：safe-delete 阈值/ACL 拦截时只记 skipped，绝不中断报告落盘。
             if evict_cache and not dry_run:
                 try:
-                    _evict(slug, evicted, evict_skipped)
+                    _evict(slug, evicted, evict_skipped,
+                           cache_root=cache_root)
                 except Exception:                             # noqa: BLE001
                     evict_skipped.append(slug)
 

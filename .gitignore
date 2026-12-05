@@ -17,6 +17,10 @@ benchmarks/results/.slice_cache/
 .vscode/
 .idea/
 
+# 冒烟/探针的工作区临时夹具（M509：以前只写在本机 .git/info/exclude，
+# 干净克隆里跑一遍冒烟就多出一个未追踪的 .tmp/ —— 必须随仓库一起忽略）
+.tmp/
+
 # 本地工作区配置（记忆/会话数据）
 .workbuddy/
 

@@ -23,9 +23,18 @@ if [ -z "$PY" ]; then
   exit 1
 fi
 
-echo "pre-push: 冒烟测试 ..."
-"$PY" benchmarks/smoke_test_chains.py > /dev/null
+echo "pre-push: 冒烟测试（Tier 1：零真实仓依赖）..."
+"$PY" benchmarks/smoke_test_chains.py --strict-offline > /dev/null
 echo "pre-push: 冒烟通过 ✔"
+
+# M510 Tier 2：真正依赖 reference_repos/ 的集成断言（靶场 benchmark、真实仓
+# 切片对账）。干净克隆没有靶场时 0 秒跳过；有靶场才跑，缺哪个仓就 SKIP 哪个。
+if [ -d reference_repos ] \
+   && [ -n "$(ls -A reference_repos 2>/dev/null | grep -v '^[.]gitkeep$')" ]; then
+  echo "pre-push: Tier 2 靶场集成断言 ..."
+  "$PY" benchmarks/smoke_repos_suite.py > /dev/null
+  echo "pre-push: Tier 2 通过 ✔"
+fi
 
 echo "pre-push: 争议登记核对 ..."
 "$PY" benchmarks/export_disputes.py --check

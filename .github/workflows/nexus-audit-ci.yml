@@ -15,10 +15,13 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install httpx
-      # 判据链路断言 [1]-[68]：纯本地、不调模型、不需要靶场仓库
-      # （靶场 E2E 断言会在 reference_repos 缺失时自动跳过）
-      - name: 冒烟测试
-        run: python benchmarks/smoke_test_chains.py
+      # Tier 1 判据链路断言：纯本地、不调模型、**零 reference_repos 依赖**。
+      # `--strict-offline` 是默认语义的显式声明：收尾会校验"未探测靶场"且
+      # "断言数 == 离线基线"，少跑一条就红（M510 分层的核心保证）。
+      # Tier 2（真实仓集成断言）在 benchmarks/smoke_repos_suite.py，由本地
+      # pre-push 按 reference_repos/ 是否存在条件调用。
+      - name: 冒烟测试（Tier 1）
+        run: python benchmarks/smoke_test_chains.py --strict-offline
       # 争议登记的证据必须逐字对得上源码（防"编造证据"回流）
       - name: 争议登记核对
         run: python benchmarks/export_disputes.py --check

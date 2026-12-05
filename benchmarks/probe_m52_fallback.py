@@ -156,8 +156,14 @@ def is_bilateral_conserving(body: str) -> bool:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="M52 退回桶专项探针（只读）")
-    ap.add_argument("--json", default=str(ROOT / "benchmarks" / "results" /
-                                          "probe_m52.json"))
+    # M509：`--out` 是**唯一**写盘入口，`--json` 保留为兼容别名。
+    # 冒烟测试必须传临时路径：默认落点是已追踪的 benchmarks/results/
+    # probe_m52.json，干净克隆里跑一遍就会把它写成零值。
+    default_out = ROOT / "benchmarks" / "results" / "probe_m52.json"
+    ap.add_argument("--out", "--json", dest="json", default=str(default_out),
+                    metavar="PATH",
+                    help="探针结果落点（默认 benchmarks/results/probe_m52.json；"
+                         "冒烟/CI 请传临时路径）")
     args = ap.parse_args()
 
     # 官方真值反查表：文件 basename → {(该类目下的 vul 行集合)}
@@ -169,17 +175,25 @@ def main() -> int:
     truth: dict[str, set[int]] = {}
     sbrepo = ROOT / "reference_repos" / "smartbugs-curated-main"
     meta_file = sbrepo / "vulnerabilities.json"
-    if meta_file.exists():
-        meta = json.loads(meta_file.read_text(encoding="utf-8"))
-        for entry in meta:
-            fn = Path(entry["path"]).name
-            lines = set()
-            for v in entry["vulnerabilities"]:
-                if v["category"] != "access_control":
-                    continue
-                lines |= set(v["lines"])
-            if lines:
-                truth[fn] = lines
+    if not meta_file.exists():
+        # M509：没有真实靶场就不写盘 —— 零统计覆盖上去等于篡改追踪文件。
+        print("=" * 72)
+        print("M52 access_control 退回桶专项探针（只读）")
+        print("=" * 72)
+        print("  SKIP smartbugs-curated-main 不在 reference_repos，未写盘")
+        print(f"  （--out {args.json} 保持原样）")
+        return 0
+
+    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    for entry in meta:
+        fn = Path(entry["path"]).name
+        lines = set()
+        for v in entry["vulnerabilities"]:
+            if v["category"] != "access_control":
+                continue
+            lines |= set(v["lines"])
+        if lines:
+            truth[fn] = lines
 
     stats = Counter()
     by_bench = defaultdict(Counter)
@@ -248,9 +262,11 @@ def main() -> int:
               + (f" OFFICIAL_VUL" if r.get("official_vul") else ""))
 
     out = {"stats": dict(stats), "hits": hits, "vul_hits": vul_hits}
-    Path(args.json).write_text(json.dumps(out, ensure_ascii=False, indent=1),
-                               encoding="utf-8")
-    print(f"\n写入 {args.json}")
+    out_path = Path(args.json)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(out, ensure_ascii=False, indent=1),
+                        encoding="utf-8")
+    print(f"\n写入 {out_path}")
     return 0
 
 

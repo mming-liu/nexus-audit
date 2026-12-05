@@ -237,8 +237,14 @@ def _cached_tag_for(rec: dict, cache_root: Path | str | None = None) -> str:
     except Exception:                                         # noqa: BLE001
         return ""
     root = Path(cache_root) if cache_root else upstream_sync.CACHE_ROOT
-    repo = root / upstream_sync.safe_dirname(slug)
-    if not (repo / ".git").is_dir():
+    # M509：缓存根可能落在受限目录（Linux CI 的 /root、Windows 的 ProgramData
+    # 或只读挂载）——目录探测本身就可能抛 PermissionError。版本回填是**可选
+    # 只读取证**，探不到就当没有，绝不能让一次 stat 把整份报告打死。
+    try:
+        repo = root / upstream_sync.safe_dirname(slug)
+        if not (repo / ".git").is_dir():
+            return ""
+    except OSError:
         return ""
     rc, out = upstream_sync._git(
         ["tag", "--contains", head, "--sort=-v:refname"], cwd=repo, timeout=20)
