@@ -15,6 +15,33 @@ verdict 路由全覆盖 / 缓存指纹算法稳定 / 35 类补丁器就位 / PoC
 > 野战口径（`benchmarks/results/wild_hunt.json`）：**50 个真实开源仓库 /
 > 15,800 个入口 / 208 个独立根因 / 126 个跨仓簇（15 个多仓共现）**。
 
+## v1.5.44 双轨选仓与 worktree 双态（M521 → M524）
+
+- **M521 `git worktree` 自动双态执行器**（`core/sandbox/worktree_runner.py`）：
+  - `WorktreeRunner.run(repo_dir, patch_file, …)`：`git worktree add --detach`
+    切出 pre/post 两棵隔离树 → 只在 post 树 `git apply --check` + `git apply`
+    → 交给 `TwoStateVerifier` 跑双态负对照 → `finally` 强制
+    `worktree remove --force` + `prune`，**零残留、零改动原仓库**；
+  - 补丁无法应用直接 `patch_apply_error`（绝不半应用）；支持 `pytest` 与
+    `mvn test -Dtest=…` 等自定义命令；
+  - `cli.py verify-finding` 新增互斥自动模式：`--repo` + `--patch`（原
+    `--pre-dir`/`--post-dir` 手动模式保留），`--ref`/`--timeout` 可调。
+- **M522 周度 GHSA 靶向选仓 + 披露 SLA**：
+  - `cli.py scout-ghsa --days 90`：消费 GitHub Advisory Database，筛选近 90 天
+    有**已复核 GHSA** 的 Java/Python/Solidity 仓（撤稿/未复核/超期/归档/非目标
+    生态全部剔除），按 `closure_readiness` 排序，写
+    `.cache/scout_meta/ghsa_targets.json` 与 SQLite `targets`；
+    `--advisories-json` 可离线回放，`NEXUS_NO_NETWORK` 下零请求；
+  - `evaluate_case_sla()`：`pending_review`/`pending_triage` 按
+    `submitted_at`/`last_followup_at` 计时，`>=7d` 首次跟进、`>=14d` 换通道、
+    `>=30d` 止损转档/转 MITRE；
+  - `check_maintainer_liveness()`：外发前预检目标仓近 30 天是否有真人维护者
+    活动（bot / 路人回复不算）；
+  - `cli.py stats` 增补 SLA 看板与可选 `--activity-json`，原有统计字段不变。
+- **M523**：`[365]` 23 条正反例（全部本地临时 git 仓 + mock fetch，0 网络）；
+  Tier 1 离线基线 2,228 → 2,251；新增 `docs/OPS_PLAYBOOK.md`（双轨巡猎与
+  周度规则批处理纪律）。
+
 ## v1.5.43 状态层与策略解耦（M517 → M520）
 
 - **M517 单文件 SQLite 状态层**（`core/context/state_store.py`）：
@@ -400,6 +427,7 @@ nexus-audit/
 | `core/context/state_store.py` | 单文件 SQLite 状态层（`.state/nexus.db`，可重建的派生索引） |
 | `core/context/policy_loader.py` | 策略词表加载（可选 pyyaml；坏配置逐组回退内置默认） |
 | `config/rules_policy.yaml` | 4 组纯策略词表（工具库 / 高敏写 / 哈希语境 / 对象存储） |
+| `core/sandbox/worktree_runner.py` | `git worktree` 自动双态执行（切两棵树 → 打补丁 → 验证 → 零残留清理） |
 | `benchmarks/ab_votes.py` | 采样策略一致性 A/B：两种策略各跑 2 轮，比两轮之间的翻转数 |
 | `benchmarks/offline_baseline.py` | 对照组：纯 sink 关键词匹配 |
 

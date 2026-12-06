@@ -1605,3 +1605,227 @@ def scout_daily(languages: list[str] | tuple[str, ...] = ("java", "python",
             "http_requests": http_requests,
             "budget_exhausted": budget_exhausted,
             "error": "; ".join(errors)[:400]}
+
+
+# ---------------- M522：周度 GHSA 靶向选仓 ----------------
+#
+# 每日巡猎是"追新提交"，周度这条轨是"追披露"：近 90 天有**已复核 GHSA**
+# 的目标生态仓，说明维护者真的走披露流程（比 SECURITY.md 更硬的闭环信号）。
+# 选进来后按 closure_readiness 排序，优先做"维护者愿意配合"的仓。
+GHSA_ADVISORY_URL = (f"{GH_API}/advisories?type=reviewed"
+                     "&per_page={per_page}&page={page}")
+GHSA_ECOSYSTEM_LANG = {"maven": "java", "gradle": "java", "pip": "python"}
+# Solidity 在 GHSA 里没有独立 ecosystem，npm 包装的 solc/hardhat 工具链
+# 用包名特征识别（只认明确指向 Solidity 工具链的词，不误吃普通 web3 库）。
+SOLIDITY_NPM_RE = re.compile(
+    r"solidity|solc|hardhat|foundry|truffle|openzeppelin|ethers|web3", re.I)
+SEVERITY_RANK = {"critical": 4, "high": 3, "moderate": 2, "low": 1}
+
+
+def _advisory_slug(adv: dict) -> str:
+    """从 `source_code_location` / references 里取 `owner/repo`。"""
+    candidates = [str(adv.get("source_code_location") or "")]
+    for ref in adv.get("references") or []:
+        if isinstance(ref, dict):
+            candidates.append(str(ref.get("url") or ""))
+        else:
+            candidates.append(str(ref))
+    for text in candidates:
+        m = re.search(r"github\.com/([^/\s]+)/([^/\s#?]+)", text)
+        if m:
+            return f"{m.group(1)}/{m.group(2).removesuffix('.git')}"
+    return ""
+
+
+def _advisory_languages(adv: dict) -> set[str]:
+    langs: set[str] = set()
+    for vuln in adv.get("vulnerabilities") or []:
+        pkg = (vuln or {}).get("package") or {}
+        eco = str(pkg.get("ecosystem") or "").lower()
+        name = str(pkg.get("name") or "")
+        if eco in GHSA_ECOSYSTEM_LANG:
+            langs.add(GHSA_ECOSYSTEM_LANG[eco])
+        elif eco == "npm" and SOLIDITY_NPM_RE.search(name):
+            langs.add("solidity")
+    return langs
+
+
+def scout_ghsa_targets(*, days: int = 90, per_page: int = 100,
+                       max_pages: int = 5,
+                       max_http_requests: int | None = None,
+                       fetch_fn=None, now: float | None = None,
+                       db_path: Path | str | None = None,
+                       out: Path | str | None = None,
+                       cache_dir: Path | str | None = None) -> dict:
+    """近 N 天有已复核 GHSA 的目标生态仓（周度轨，默认 90 天）。
+
+    预算与门禁沿用侦察既有纪律：
+      · `NEXUS_NO_NETWORK=1` 时零请求（返回 `network_disabled`）；
+      · `max_http_requests` 默认 `_default_http_budget()`，每翻一页扣 1；
+      · `fetch_fn(url=…, page=…) -> {"ok", "items", "error"}` 可注入离线夹具。
+
+    过滤（全部确定性，便于单测）：
+      · `withdrawn_at` 非空 → 撤稿；
+      · `github_reviewed_at` 为空 → 未复核（`type=reviewed` 的兜底校验）；
+      · `published_at` 早于窗口 → 超期；
+      · `repo_archived` / `archived` 为真 → 归档仓；
+      · 生态不在 Java/Python/Solidity → 非目标。
+    去重后按 `closure_readiness`（有 GHSA 记 0.4，DB 里已知 SECURITY.md 再
+    加 0.6）降序、同分按最近披露降序。
+    """
+    if os.getenv("NEXUS_NO_NETWORK", "").lower() in {"1", "true", "yes"} \
+            and fetch_fn is None:
+        return {"ok": False, "source": "ghsa", "items": [],
+                "reason": "network_disabled", "dropped": {}, "fetched": 0,
+                "http_requests": 0}
+    now_ts = float(now if now is not None else time.time())
+    since = now_ts - max(1, int(days)) * 86400
+    budget = (_default_http_budget() if max_http_requests is None
+              else max(0, int(max_http_requests)))
+    requests = 0
+    fetched = 0
+    errors: list[str] = []
+    advisories: list[dict] = []
+    for page in range(1, max(1, int(max_pages)) + 1):
+        if budget <= 0:
+            break
+        url = GHSA_ADVISORY_URL.format(per_page=int(per_page), page=page)
+        if fetch_fn is not None:
+            payload = fetch_fn(url=url, page=page)
+        else:
+            ok, data, why = _get(url)
+            payload = {"ok": ok,
+                       "items": (data or {}).get("items") if isinstance(
+                           data, dict) else (data if isinstance(data, list)
+                                             else []),
+                       "error": why}
+        requests += 1
+        budget -= 1
+        if not payload.get("ok"):
+            errors.append(str(payload.get("error") or "fetch_failed"))
+            break
+        items = payload.get("items") or []
+        fetched += len(items)
+        advisories.extend(x for x in items if isinstance(x, dict))
+        if len(items) < int(per_page):
+            break
+
+    dropped = {"withdrawn": 0, "unreviewed": 0, "stale": 0, "archived": 0,
+               "ecosystem": 0, "no_repo": 0}
+    by_slug: dict[str, dict] = {}
+    for adv in advisories:
+        if str(adv.get("withdrawn_at") or "").strip():
+            dropped["withdrawn"] += 1
+            continue
+        if not str(adv.get("github_reviewed_at")
+                   or adv.get("reviewed_at") or "").strip():
+            dropped["unreviewed"] += 1
+            continue
+        published = _ts_epoch(str(adv.get("published_at") or ""))
+        if published is None or published < since:
+            dropped["stale"] += 1
+            continue
+        if adv.get("repo_archived") or adv.get("archived"):
+            dropped["archived"] += 1
+            continue
+        langs = _advisory_languages(adv)
+        if not langs:
+            dropped["ecosystem"] += 1
+            continue
+        slug = _advisory_slug(adv)
+        if not slug:
+            dropped["no_repo"] += 1
+            continue
+        item = by_slug.setdefault(slug, {
+            "slug": slug, "languages": set(), "ghsa_ids": [],
+            "latest_published_at": "", "latest_ts": 0.0,
+            "severity": "", "ghsa_count": 0})
+        item["languages"] |= langs
+        item["ghsa_count"] += 1
+        ghsa_id = str(adv.get("ghsa_id") or "")
+        if ghsa_id:
+            item["ghsa_ids"].append(ghsa_id)
+        if published >= item["latest_ts"]:
+            item["latest_ts"] = published
+            item["latest_published_at"] = str(adv.get("published_at") or "")
+            item["severity"] = str(adv.get("severity") or "").lower()
+
+    # 读 DB 里已知的 SECURITY.md 状态 → 更准的 closure_readiness。
+    readiness_known: dict[str, float] = {}
+    if db_path is not None and Path(db_path).is_file():
+        try:
+            import sqlite3
+            conn = sqlite3.connect(str(db_path))
+            try:
+                for slug, readiness in conn.execute(
+                        "SELECT slug, closure_readiness FROM targets"):
+                    readiness_known[str(slug)] = float(readiness or 0.0)
+            finally:
+                conn.close()
+        except Exception:                                     # noqa: BLE001
+            readiness_known = {}
+    targets = []
+    for slug, item in by_slug.items():
+        readiness = readiness_known.get(slug)
+        if readiness is None:
+            from core.context.state_store import closure_readiness
+            readiness = closure_readiness(None, True)          # GHSA = 0.4
+        targets.append({
+            "slug": slug,
+            "languages": sorted(item["languages"]),
+            "ghsa_count": item["ghsa_count"],
+            "ghsa_ids": item["ghsa_ids"][:10],
+            "latest_published_at": item["latest_published_at"],
+            "severity": item["severity"],
+            "closure_readiness": round(float(readiness), 2),
+            "_ts": item["latest_ts"],
+        })
+    targets.sort(key=lambda x: (-x["closure_readiness"], -x["_ts"], x["slug"]))
+    for item in targets:
+        item.pop("_ts", None)
+
+    written = False
+    if out is not None:
+        try:
+            out_path = Path(out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(
+                {"generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                 "window_days": int(days), "targets": targets},
+                ensure_ascii=False, indent=2), encoding="utf-8")
+            written = True
+        except OSError as e:
+            errors.append(f"write_out_failed: {type(e).__name__}: {e}"[:200])
+    if out is None:
+        try:
+            default_out = _meta_dir(cache_dir) / "ghsa_targets.json"
+            default_out.parent.mkdir(parents=True, exist_ok=True)
+            default_out.write_text(json.dumps(
+                {"generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                 "window_days": int(days), "targets": targets},
+                ensure_ascii=False, indent=2), encoding="utf-8")
+            written = True
+        except OSError:
+            written = False
+
+    db_written = 0
+    if db_path is not None and targets:
+        try:
+            from core.context import state_store
+            conn = state_store.connect(db_path)
+            try:
+                for item in targets:
+                    state_store.upsert_target(
+                        conn, item["slug"], has_published_ghsa=True)
+                conn.commit()
+            finally:
+                conn.close()
+            db_written = len(targets)
+        except Exception as e:                                # noqa: BLE001
+            errors.append(f"db_write_failed: {type(e).__name__}: {e}"[:200])
+
+    return {"ok": bool(targets), "source": "ghsa", "items": targets,
+            "targets": targets, "fetched": fetched,
+            "http_requests": requests, "window_days": int(days),
+            "dropped": dropped, "out_written": written,
+            "db_written": db_written, "error": "; ".join(errors)[:400]}

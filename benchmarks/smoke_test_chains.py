@@ -125,9 +125,9 @@ COUNTS = {"n": 0}
 
 # Tier 1 断言数的离线基线：任何断言被悄悄跳过（缩水）都会在收尾处判红。
 # 新增/迁移断言时同步改这个数 —— 这是有意的"改基线要留痕"。
-# 2,228 = Tier 1 实际执行数（含「失败清单为空」与「未探测」两条，不含本行自检）。
-# v1.5.43 校准（+21：[364] M517–M520 回归锁）。
-TIER1_OFFLINE_BASELINE = 2228
+# 2,251 = Tier 1 实际执行数（含「失败清单为空」与「未探测」两条，不含本行自检）。
+# v1.5.44 校准（+23：[365] M521–M524 回归锁）。
+TIER1_OFFLINE_BASELINE = 2251
 
 
 def check(label: str, got, want) -> None:
@@ -15997,6 +15997,287 @@ _hdr519 = daily_hunt._header(
     review={"needs_review": True, "reasons": ["A1=1"]})
 check("M519：需要复核时报告头带原因",
       ("人工复核：**需要**" in _hdr519 and "A1=1" in _hdr519), True)
+
+# ================= [365] M521–M524：v1.5.44 回归锁 =================
+print("\n[365] M521–M524：worktree 双态 / GHSA 选仓 / 披露 SLA")
+
+# ---- M521：本地临时 git 仓 → worktree 自动双态 ----
+from core.sandbox.worktree_runner import WorktreeRunner as _WTR365  # noqa: E402
+_M521 = Path(_ws_mkdtemp("smoke_m521_"))
+_M521_REPO = _M521 / "repo"
+_M521_REPO.mkdir()
+(_M521_REPO / "impl.py").write_text(
+    "def can_delete(owner, actor):\n    return True\n", encoding="utf-8")
+(_M521_REPO / "test_security.py").write_text(
+    "from impl import can_delete\n"
+    "assert not can_delete(1001, 2002), 'IDOR'\n", encoding="utf-8")
+for _a in (["init", "-q"], ["config", "user.email", "s@e.com"],
+           ["config", "user.name", "s"], ["add", "."],
+           ["commit", "-qm", "vuln"]):
+    subprocess.run(["git", *_a], cwd=_M521_REPO, check=True,
+                   capture_output=True, text=True)
+_head365 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=_M521_REPO,
+                          capture_output=True, text=True).stdout.strip()
+# 修复版 → 取 diff → 还原，补丁文件放在仓外（原仓保持干净）。
+(_M521_REPO / "impl.py").write_text(
+    "def can_delete(owner, actor):\n    return owner == actor\n",
+    encoding="utf-8")
+_M521_PATCH = _M521 / "fix.diff"
+_M521_PATCH.write_text(subprocess.run(
+    ["git", "diff", "--", "impl.py"], cwd=_M521_REPO,
+    capture_output=True, text=True, encoding="utf-8").stdout, encoding="utf-8")
+subprocess.run(["git", "checkout", "--", "impl.py"], cwd=_M521_REPO,
+               check=True, capture_output=True)
+
+_wr365 = _WTR365(evidence_dir=_M521 / "evidence",
+                 events_path=_M521 / "events.jsonl",
+                 db_path=_M521 / "state.db").run(
+    repo_dir=_M521_REPO, patch_file=_M521_PATCH,
+    finding_key="acme/m521|authz|can_delete", value_tier="A1",
+    test_file="test_security.py",
+    test_command=[sys.executable, "test_security.py"])
+check("M521：worktree 自动双态 pre=FAIL → post=PASS → verified",
+      (_wr365.verification_status, _wr365.verified,
+       _wr365.verification.get("pre_patch"),
+       _wr365.verification.get("post_patch")),
+      ("verified", True, "FAIL", "PASS"))
+check("M521：跑完清理干净（1→1 棵工作树 + 原仓 status 为空）",
+      (_wr365.worktrees_before, _wr365.worktrees_after, _wr365.cleanup_ok,
+       subprocess.run(["git", "status", "--porcelain"], cwd=_M521_REPO,
+                      capture_output=True, text=True).stdout.strip()),
+      (1, 1, True, ""))
+check("M521：原仓 HEAD 未被切换/改动",
+      subprocess.run(["git", "rev-parse", "HEAD"], cwd=_M521_REPO,
+                     capture_output=True, text=True).stdout.strip(),
+      _head365)
+check("M521：工作树目录已删除（零残留）",
+      (_wr365.pre_patch_dir and not Path(_wr365.pre_patch_dir).exists(),
+       _wr365.post_patch_dir and not Path(_wr365.post_patch_dir).exists()),
+      (True, True))
+
+_M521_BAD = _M521 / "bad.diff"
+_M521_BAD.write_text(
+    "diff --git a/impl.py b/impl.py\n--- a/impl.py\n+++ b/impl.py\n"
+    "@@ -1,2 +1,2 @@\n-this line does not exist\n+fixed\n", encoding="utf-8")
+_wr365b = _WTR365(events_path=_M521 / "events2.jsonl",
+                  db_path=_M521 / "state2.db").run(
+    repo_dir=_M521_REPO, patch_file=_M521_BAD,
+    finding_key="acme/m521|authz|bad", value_tier="A1",
+    test_file="test_security.py",
+    test_command=[sys.executable, "test_security.py"])
+check("M521：坏补丁 → patch_apply_error 且同样零残留",
+      (_wr365b.verification_status, _wr365b.verified, _wr365b.cleanup_ok,
+       _wr365b.worktrees_after,
+       subprocess.run(["git", "status", "--porcelain"], cwd=_M521_REPO,
+                      capture_output=True, text=True).stdout.strip()),
+      ("patch_apply_error", False, True, 1, ""))
+
+# CLI 自动模式（--repo + --patch）走通且退出码 0。
+_r365cli = subprocess.run(
+    [sys.executable, str(ROOT / "cli.py"), "verify-finding",
+     "--repo", str(_M521_REPO), "--patch", str(_M521_PATCH),
+     "--finding-key", "acme/m521|authz|cli", "--test-file", "test_security.py",
+     "--test-command", f'"{sys.executable}" test_security.py',
+     "--events", str(_M521 / "cli_events.jsonl"),
+     "--evidence-dir", str(_M521 / "cli_evidence"),
+     "--db", str(_M521 / "cli_state.db"),
+     "--json", str(_M521 / "cli_result.json")],
+    capture_output=True, text=True, encoding="utf-8", errors="replace")
+_j365cli = json.loads((_M521 / "cli_result.json").read_text(encoding="utf-8"))
+check("M521：cli verify-finding --repo/--patch 自动模式 exit 0 + verified",
+      (_r365cli.returncode, _j365cli["verification_status"],
+       _j365cli["verified"], _j365cli["cleanup_ok"]),
+      (0, "verified", True, True))
+_r365mut = subprocess.run(
+    [sys.executable, str(ROOT / "cli.py"), "verify-finding",
+     "--repo", str(_M521_REPO), "--patch", str(_M521_PATCH),
+     "--pre-dir", str(_M521_REPO), "--finding-key", "x|authz|y"],
+    capture_output=True, text=True, encoding="utf-8", errors="replace")
+check("M521：--repo 与 --pre-dir 互斥 → exit 2",
+      _r365mut.returncode, 2)
+
+# ---- M522①：GHSA 靶向选仓（mock fetch，0 网络）----
+_M522 = Path(_ws_mkdtemp("smoke_m522_"))
+_M522_NOW = _dt391(2026, 12, 6, tzinfo=_tz391.utc).timestamp()
+
+
+def _adv365(ghsa, slug, eco, name, published, *, reviewed=True,
+            withdrawn="", archived=False):
+    return {"ghsa_id": ghsa, "severity": "high",
+            "published_at": published + "T00:00:00Z",
+            "github_reviewed_at": (published + "T00:00:00Z")
+            if reviewed else "",
+            "withdrawn_at": (withdrawn + "T00:00:00Z") if withdrawn else "",
+            "repo_archived": archived,
+            "source_code_location": f"https://github.com/{slug}",
+            "vulnerabilities": [{"package": {"ecosystem": eco, "name": name}}]}
+
+
+_M522_ADVS = [
+    _adv365("GHSA-1", "acme/java-app", "Maven", "com.acme:core", "2026-11-20"),
+    _adv365("GHSA-9", "acme/java-app", "Maven", "com.acme:web", "2026-12-04"),
+    _adv365("GHSA-2", "acme/py-app", "pip", "acme-core", "2026-12-01"),
+    _adv365("GHSA-3", "acme/old-app", "Maven", "com.acme:old", "2026-06-01"),
+    _adv365("GHSA-4", "acme/withdrawn", "Maven", "com.acme:w", "2026-11-25",
+            withdrawn="2026-11-30"),
+    _adv365("GHSA-5", "acme/sol-app", "npm", "hardhat", "2026-12-03"),
+    _adv365("GHSA-6", "acme/unreviewed", "Maven", "com.acme:u", "2026-12-02",
+            reviewed=False),
+    _adv365("GHSA-7", "acme/archived", "pip", "acme-arch", "2026-12-01",
+            archived=True),
+    _adv365("GHSA-8", "acme/php-app", "composer", "acme/php", "2026-12-01"),
+]
+
+
+def _fetch365(*, url, page):                        # noqa: ARG001
+    return {"ok": True, "items": _M522_ADVS if int(page) == 1 else [],
+            "error": ""}
+
+
+_M522_DB = _M522 / "state.db"
+_M522_OUT = _M522 / "ghsa_targets.json"
+_r522 = target_scout.scout_ghsa_targets(
+    fetch_fn=_fetch365, now=_M522_NOW, db_path=_M522_DB, out=_M522_OUT)
+_slugs522 = [t["slug"] for t in _r522["targets"]]
+check("M522：近 90 天已复核 GHSA 的目标生态仓（去重 + 排序）",
+      _slugs522, ["acme/java-app", "acme/sol-app", "acme/py-app"])
+check("M522：撤稿/未复核/超期/归档/非目标生态被剔除",
+      (_r522["dropped"]["withdrawn"], _r522["dropped"]["unreviewed"],
+       _r522["dropped"]["stale"], _r522["dropped"]["archived"],
+       _r522["dropped"]["ecosystem"]), (1, 1, 1, 1, 1))
+check("M522：同一仓多条 GHSA 合并计数",
+      [t["ghsa_count"] for t in _r522["targets"]
+       if t["slug"] == "acme/java-app"], [2])
+_conn365 = _store364.connect(_M522_DB)
+_rows365 = _conn365.execute(
+    "SELECT slug, has_published_ghsa, closure_readiness FROM targets "
+    "ORDER BY slug").fetchall()
+_conn365.close()
+check("M522：写入 SQLite targets（GHSA=1 / 就绪度 0.4）",
+      [(r[0], r[1], r[2]) for r in _rows365],
+      [("acme/java-app", 1, 0.4), ("acme/py-app", 1, 0.4),
+       ("acme/sol-app", 1, 0.4)])
+check("M522：结果落盘 .cache/scout_meta 同构 JSON",
+      (json.loads(_M522_OUT.read_text(encoding="utf-8"))
+       ["targets"][0]["slug"]), "acme/java-app")
+_old_env = os.environ.get("NEXUS_NO_NETWORK")
+os.environ["NEXUS_NO_NETWORK"] = "1"
+try:
+    _r522off = target_scout.scout_ghsa_targets(now=_M522_NOW)
+finally:
+    if _old_env is None:
+        os.environ.pop("NEXUS_NO_NETWORK", None)
+    else:
+        os.environ["NEXUS_NO_NETWORK"] = _old_env
+check("M522：NEXUS_NO_NETWORK 下零请求（network_disabled）",
+      (_r522off["ok"], _r522off.get("reason"),
+       _r522off.get("http_requests")), (False, "network_disabled", 0))
+
+# CLI 离线回放：--advisories-json 读同一份夹具。
+_M522_FIX = _M522 / "advisories.json"
+_M522_FIX.write_text(json.dumps({"items": _M522_ADVS}, ensure_ascii=False),
+                     encoding="utf-8")
+_r522cli = subprocess.run(
+    [sys.executable, str(ROOT / "cli.py"), "scout-ghsa",
+     "--advisories-json", str(_M522_FIX),
+     "--db", str(_M522 / "cli_state.db"),
+     "--out", str(_M522 / "cli_targets.json"),
+     "--json", str(_M522 / "cli_scout.json")],
+    capture_output=True, text=True, encoding="utf-8", errors="replace")
+_s522cli = json.loads((_M522 / "cli_scout.json").read_text(encoding="utf-8"))
+check("M522：cli scout-ghsa 离线回放 exit 0 + 3 个目标",
+      (_r522cli.returncode, len(_s522cli["targets"])), (0, 3))
+
+# ---- M522②：披露 SLA（确定性节点）----
+_M522_CASES = [
+    {"case_id": "c3", "status": "pending_review", "channel": "ghsa",
+     "submitted_at": "2026-12-03", "last_followup_at": ""},
+    {"case_id": "c7", "status": "pending_triage", "channel": "mitre",
+     "submitted_at": "2026-11-28", "last_followup_at": ""},
+    {"case_id": "c14", "status": "pending_review", "channel": "ghsa",
+     "submitted_at": "2026-11-21", "last_followup_at": ""},
+    {"case_id": "c30", "status": "pending_triage", "channel": "issue",
+     "submitted_at": "2026-11-05", "last_followup_at": ""},
+    {"case_id": "cX", "status": "archived", "channel": "ghsa",
+     "submitted_at": "2026-01-01", "last_followup_at": ""},
+    {"case_id": "cN", "status": "pending_review", "channel": "ghsa",
+     "submitted_at": "", "last_followup_at": ""},
+]
+_alerts365 = _bcp360.evaluate_case_sla(_M522_CASES, now="2026-12-06")
+_stage365 = {a["case_id"]: (a["days"], a["stage"]) for a in _alerts365}
+check("M522：SLA 精准区分 <7d / T+7 / T+14 / T+30",
+      (_stage365["c3"], _stage365["c7"], _stage365["c14"],
+       _stage365["c30"]),
+      ((3, "none"), (8, "first_followup"), (15, "switch_channel"),
+       (31, "escalate")))
+check("M522：archived 不提醒、缺日期标 unscheduled",
+      ("cX" in _stage365, _stage365["cN"][1]), (False, "unscheduled"))
+_sla_counts365 = _bcp360.summarize_sla(_alerts365)
+check("M522：SLA 看板计数（T+30/T+14/T+7/在轨/未排期）",
+      (_sla_counts365["T+30"], _sla_counts365["T+14"],
+       _sla_counts365["T+7"], _sla_counts365["on_track"],
+       _sla_counts365["unscheduled"]), (1, 1, 1, 1, 1))
+_alerts365b = _bcp360.evaluate_case_sla(
+    [{"case_id": "cF", "status": "pending_review",
+      "submitted_at": "2026-11-01", "last_followup_at": "2026-12-05"}],
+    now="2026-12-06")
+check("M522：last_followup_at 优先于 submitted_at 计时",
+      (_alerts365b[0]["days"], _alerts365b[0]["stage"]), (1, "none"))
+
+# ---- M522③：维护者活性预检（正反例）----
+_live365 = _bcp360.check_maintainer_liveness(
+    [{"actor": "alice", "created_at": "2026-12-01T10:00:00Z", "kind": "comment"}],
+    now="2026-12-06T00:00:00Z")
+check("M522：近 30 天有真人维护者活动 → alive=True",
+      (_live365["alive"], _live365["count"], _live365["last_actor"]),
+      (True, 1, "alice"))
+_dead365 = _bcp360.check_maintainer_liveness(
+    [{"actor": "dependabot[bot]", "created_at": "2026-12-05T00:00:00Z"},
+     {"actor": "bob", "created_at": "2026-09-01T00:00:00Z"}],
+    now="2026-12-06T00:00:00Z")
+check("M522：只有 bot + 超窗路人 → alive=False",
+      (_dead365["alive"], _dead365["count"], _dead365["skipped_bot"]),
+      (False, 0, 1))
+_live365b = _bcp360.check_maintainer_liveness(
+    [{"actor": "bob", "created_at": "2026-12-05T00:00:00Z"}],
+    now="2026-12-06T00:00:00Z", maintainer_logins=["alice"])
+check("M522：maintainer_logins 名单外的回复不算维护者活动",
+      _live365b["alive"], False)
+
+# ---- M522④：stats 整合 SLA（--json 字段，零破坏原字段）----
+_M522_STATS_CASES = _M522 / "cases.json"
+_M522_STATS_CASES.write_text(json.dumps({
+    "schema_version": 1, "updated_at": "2026-12-01", "cases": [
+        {"case_id": "s30", "slug": "acme/app", "cwe": "CWE-89",
+         "channel": "mitre", "external_id": "CAN-9",
+         "status": "pending_review", "submitted_at": "2026-11-01",
+         "last_followup_at": "", "closed_with_credit": False,
+         "kit_path": "cve_submission_kit/01_metasfresh.md"}],
+}, ensure_ascii=False), encoding="utf-8")
+_r522stats = subprocess.run(
+    [sys.executable, str(ROOT / "cli.py"), "stats",
+     "--db", str(_M522 / "stats.db"), "--cases", str(_M522_STATS_CASES),
+     "--daily-json", str(_M522 / "none.json"),
+     "--json", str(_M522 / "stats.json")],
+    capture_output=True, text=True, encoding="utf-8", errors="replace")
+_s522stats = json.loads((_M522 / "stats.json").read_text(encoding="utf-8"))
+check("M522：stats --json 含 sla，且保留原有统计字段",
+      (_r522stats.returncode, _s522stats["sla"]["counts"]["T+30"],
+       "scan_runs" in _s522stats, "tiers" in _s522stats),
+      (0, 1, True, True))
+_live365j = _M522 / "activity.json"
+_live365j.write_text(json.dumps(
+    [{"actor": "carol", "created_at": "2026-12-04T00:00:00Z"}]),
+    encoding="utf-8")
+_r522live = subprocess.run(
+    [sys.executable, str(ROOT / "cli.py"), "stats",
+     "--db", str(_M522 / "stats.db"), "--cases", str(_M522_STATS_CASES),
+     "--activity-json", str(_live365j),
+     "--json", str(_M522 / "stats2.json")],
+    capture_output=True, text=True, encoding="utf-8", errors="replace")
+_s522live = json.loads((_M522 / "stats2.json").read_text(encoding="utf-8"))
+check("M522：stats --activity-json 输出维护者活性",
+      (_r522live.returncode, _s522live["liveness"]["alive"]), (0, True))
 
 check("M148：失败清单为空", len(FAILS), 0)
 

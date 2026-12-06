@@ -6134,6 +6134,31 @@ def cmd_stats(args) -> int:
                 pass
     summary = state_store.health_summary(conn)
     conn.close()
+    # M522：披露 SLA（纯函数，读 cases.json，不写回）+ 可选维护者活性预检。
+    try:
+        from tools import build_case_portfolio as _portfolio
+        _case_data = _portfolio.load_cases(
+            Path(args.cases) if args.cases else None)
+        _alerts = _portfolio.evaluate_case_sla(_case_data["cases"])
+        summary["sla"] = {"alerts": _alerts,
+                          "counts": _portfolio.summarize_sla(_alerts)}
+    except Exception as e:                                     # noqa: BLE001
+        summary["sla"] = {"alerts": [], "counts": {},
+                          "error": f"{type(e).__name__}: {e}"}
+    if args.activity_json:
+        try:
+            _activity = json.loads(
+                Path(args.activity_json).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            _activity = []
+            summary["liveness"] = {"alive": False, "count": 0,
+                                   "error": f"{type(e).__name__}: {e}"}
+        if isinstance(_activity, dict):
+            _activity = (_activity.get("events")
+                         or _activity.get("items") or [])
+        if "liveness" not in summary:
+            summary["liveness"] = _portfolio.check_maintainer_liveness(
+                _activity, window_days=30)
     summary["db"] = str(db)
     summary["db_exists"] = db.is_file()
     summary["synced_in_memory"] = synced
@@ -6159,6 +6184,80 @@ def cmd_stats(args) -> int:
                                   sorted(c["by_channel"].items())) or "—"))
     print(f"  SECURITY.md：{tgt['with_security_md']}/{tgt['security_md_known']} 仓"
           f"（{tgt['security_md_ratio'] * 100:.1f}%）")
+    _sla = summary.get("sla") or {}
+    _sc = _sla.get("counts") or {}
+    if _sc:
+        print(f"  披露 SLA：T+30 {_sc.get('T+30', 0)} ｜ T+14 "
+              f"{_sc.get('T+14', 0)} ｜ T+7 {_sc.get('T+7', 0)} ｜ "
+              f"在轨 {_sc.get('on_track', 0)}")
+        _overdue = [a for a in (_sla.get("alerts") or [])
+                    if a.get("stage") not in (None, "", "none",
+                                              "unscheduled")]
+        if _overdue:
+            print("  待跟进：" + "、".join(
+                f"{a['case_id']}(T+{a['days']}d)" for a in _overdue[:6]))
+    if "liveness" in summary:
+        _lv = summary["liveness"]
+        print(f"  维护者活性（近 30 天）："
+              f"{'活跃' if _lv.get('alive') else '无真人活动'} "
+              f"｜ {_lv.get('count', 0)} 条"
+              + (f" ｜ 最近 {_lv.get('last_at')}" if _lv.get("last_at") else ""))
+    return 0
+
+
+def cmd_scout_ghsa(args) -> int:
+    """M522：周度 GHSA 靶向选仓（近 N 天有已复核披露的目标生态仓）。"""
+    from core.context import target_scout
+
+    fetch_fn = None
+    if args.advisories_json:
+        try:
+            payload = json.loads(Path(args.advisories_json).read_text(
+                encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            print(f"[scout-ghsa] 读不到 --advisories-json: {e}", file=sys.stderr)
+            return 2
+        items = payload.get("items") if isinstance(payload, dict) else payload
+        items = [x for x in (items or []) if isinstance(x, dict)]
+
+        def fetch_fn(*, url, page):          # noqa: ARG001
+            return {"ok": True,
+                    "items": items if int(page) == 1 else [],
+                    "error": ""}
+
+    db_path = None if args.no_db else _resolve_state_db(args.db)
+    res = target_scout.scout_ghsa_targets(
+        days=args.days, per_page=args.per_page, max_pages=args.max_pages,
+        max_http_requests=args.max_requests, fetch_fn=fetch_fn,
+        db_path=db_path, out=args.out)
+    if args.json:
+        out = Path(args.json)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(res, ensure_ascii=False, indent=2),
+                       encoding="utf-8")
+    if not res.get("ok"):
+        if res.get("reason") == "network_disabled":
+            print("[scout-ghsa] 网络被禁用（NEXUS_NO_NETWORK=1）；"
+                  "可用 --advisories-json 离线回放", file=sys.stderr)
+            return 3
+        print(f"[scout-ghsa] 未选出目标（fetched={res.get('fetched', 0)}）"
+              + (f"：{res.get('error')}" if res.get("error") else ""),
+              file=sys.stderr)
+        return 1
+    dropped = res.get("dropped") or {}
+    print(f"[scout-ghsa] 近 {res['window_days']} 天已复核披露 → "
+          f"{len(res['targets'])} 个目标仓（请求 {res['http_requests']} 次）")
+    print("  过滤：撤稿 {withdrawn} ｜ 未复核 {unreviewed} ｜ 超期 {stale} ｜ "
+          "归档 {archived} ｜ 非目标生态 {ecosystem} ｜ 无仓 {no_repo}".format(
+              **{k: dropped.get(k, 0) for k in
+                 ("withdrawn", "unreviewed", "stale", "archived",
+                  "ecosystem", "no_repo")}))
+    for item in res["targets"][:8]:
+        print(f"  - {item['slug']} ｜ {'/'.join(item['languages'])} ｜ "
+              f"GHSA×{item['ghsa_count']} ｜ 就绪度 "
+              f"{item['closure_readiness']}")
+    print(f"  输出：{args.out or '（默认 .cache/scout_meta/ghsa_targets.json）'}"
+          f" ｜ 入库 {res.get('db_written', 0)} 行")
     return 0
 
 
@@ -6469,11 +6568,15 @@ nexus-audit:
 
 
 def cmd_verify_finding(args) -> int:
-    """M514：把双态负对照验证器接进 CLI（A1 门控 + 证据 + 事件流）。
+    """M514/M521：双态负对照验证（手动两棵树 / worktree 自动模式）。
 
     `TwoStateVerifier` 的结论只有一档可信：pre_patch 必须 FAIL、post_patch
     必须 PASS（`verified`）。其余状态一律不是实证 —— 非 A1 直接
     `skipped_non_a1`，缺 post 树 `unverified_single_state`，假桩同样单态。
+
+    两种互斥模式：
+      · 手动：`--pre-dir` + `--post-dir`（调用方自己准备两棵树）；
+      · 自动：`--repo` + `--patch`（WorktreeRunner 切两棵树、打补丁、清理）。
 
     退出码：0 = verified；1 = 未通过（含门控跳过）；2 = 用法/环境错误。
     """
@@ -6501,6 +6604,20 @@ def cmd_verify_finding(args) -> int:
               file=sys.stderr)
         return 2
 
+    auto = bool(args.repo)
+    manual = bool(args.pre_dir or args.post_dir)
+    if auto and manual:
+        print("[verify-finding] --repo/--patch 与 --pre-dir/--post-dir 互斥",
+              file=sys.stderr)
+        return 2
+    if auto and not args.patch:
+        print("[verify-finding] 自动模式必须给 --patch <diff>", file=sys.stderr)
+        return 2
+    if not auto and not args.pre_dir:
+        print("[verify-finding] 缺 --pre-dir（或改用 --repo + --patch）",
+              file=sys.stderr)
+        return 2
+
     events_path = Path(args.events) if args.events else None
     evidence_dir = Path(args.evidence_dir) if args.evidence_dir else None
     db_path = None if args.no_db else _resolve_state_db(args.db)
@@ -6511,6 +6628,31 @@ def cmd_verify_finding(args) -> int:
         cmd = shlex.split(args.test_command, posix=True)
     else:
         cmd = None
+
+    if auto:
+        from core.sandbox.worktree_runner import WorktreeRunner
+        runner = WorktreeRunner(evidence_dir=evidence_dir,
+                                events_path=events_path, db_path=db_path,
+                                timeout=int(args.timeout))
+        wr = runner.run(
+            repo_dir=args.repo, patch_file=args.patch, finding_key=key,
+            value_tier=args.tier, test_file=args.test_file or DEFAULT_TEST_FILE,
+            test_command=cmd, ref=args.ref or "HEAD", record=record,
+            force_tier=bool(args.force_tier), timeout=int(args.timeout))
+        payload = wr.to_dict()
+        if args.json:
+            out = Path(args.json)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
+                           encoding="utf-8")
+        print(f"[verify-finding] worktree: {key} → "
+              f"{wr.verification_status}（verified={wr.verified}）")
+        print(f"  patch_apply_ok={wr.patch_apply_ok} "
+              f"cleanup_ok={wr.cleanup_ok} "
+              f"worktrees={wr.worktrees_before}→{wr.worktrees_after}"
+              + (f" reason={wr.reason}" if wr.reason else ""))
+        return 0 if wr.verified else 1
+
     patch_diff = ""
     if args.patch:
         try:
@@ -6912,10 +7054,16 @@ def main():
     p_verify.add_argument("--finding-key", default=None, metavar="KEY",
                           help="<owner/repo>|<category>|<unit>"
                                "（缺省时由 --record 推导）")
-    p_verify.add_argument("--pre-dir", required=True, metavar="DIR",
-                          help="补丁前工作目录（必须能复现失败）")
+    p_verify.add_argument("--pre-dir", default=None, metavar="DIR",
+                          help="补丁前工作目录（必须能复现失败；手动模式）")
     p_verify.add_argument("--post-dir", default=None, metavar="DIR",
                           help="补丁后工作目录（缺省 → unverified_single_state）")
+    p_verify.add_argument("--repo", default=None, metavar="DIR",
+                          help="M521：本地 git 仓（自动模式，与 --pre-dir 互斥）")
+    p_verify.add_argument("--ref", default="HEAD", metavar="REF",
+                          help="M521：worktree 切出点（默认 HEAD）")
+    p_verify.add_argument("--timeout", type=int, default=120, metavar="SEC",
+                          help="M521：worktree/测试超时秒数（默认 120）")
     p_verify.add_argument("--test-file", default=None, metavar="FILE",
                           help="两态共用的测试文件名（默认 test_security.py）")
     p_verify.add_argument("--tier", default="A1",
@@ -6991,6 +7139,35 @@ def main():
                          metavar="JSON",
                          help="daily_hunt.json 路径（默认 benchmarks/results/"
                               "daily_hunt.json）")
+    p_stats.add_argument("--activity-json", dest="activity_json", default=None,
+                         metavar="JSON",
+                         help="M522：维护者活跃事件 JSON（列表或 {events:[…]}），"
+                              "用于外发前 30 天活性预检")
+    p_scout_ghsa = sub.add_parser(
+        "scout-ghsa",
+        help="M522：周度 GHSA 靶向选仓（近 90 天有已复核披露的目标生态仓）")
+    p_scout_ghsa.add_argument("--days", type=int, default=90,
+                              help="披露窗口天数（默认 90）")
+    p_scout_ghsa.add_argument("--per-page", dest="per_page", type=int,
+                              default=100, help="每页条数（默认 100）")
+    p_scout_ghsa.add_argument("--max-pages", dest="max_pages", type=int,
+                              default=5, help="最多翻几页（默认 5）")
+    p_scout_ghsa.add_argument("--max-requests", dest="max_requests",
+                              type=int, default=None,
+                              help="本轮 HTTP 预算（默认按 Token 24 / 8）")
+    p_scout_ghsa.add_argument("--db", default=None, metavar="DB",
+                              help="状态库路径（默认 .state/nexus.db）")
+    p_scout_ghsa.add_argument("--out", default=None, metavar="JSON",
+                              help="选仓结果输出（默认 .cache/scout_meta/"
+                                   "ghsa_targets.json）")
+    p_scout_ghsa.add_argument("--advisories-json", dest="advisories_json",
+                              default=None, metavar="JSON",
+                              help="离线回放：本地 advisory 列表（list 或 "
+                                   "{items:[…]}），零网络")
+    p_scout_ghsa.add_argument("--json", default=None, metavar="OUT.json",
+                              help="机器可读结果")
+    p_scout_ghsa.add_argument("--no-db", dest="no_db", action="store_true",
+                              help="不写状态库（沙箱/冒烟用）")
     p_watch = sub.add_parser(
         "watch", help="M152：增量首杀监控（只报本次提交新引入的规则层 P0）")
     p_watch.add_argument("repos", nargs="+", metavar="REPO",
@@ -7046,6 +7223,8 @@ def main():
         sys.exit(cmd_case_update(args))
     elif args.command == "stats":
         sys.exit(cmd_stats(args))
+    elif args.command == "scout-ghsa":
+        sys.exit(cmd_scout_ghsa(args))
     else:
         cmd_pr_scan(args)
 

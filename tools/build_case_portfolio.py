@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import re
 import sys
@@ -105,6 +106,171 @@ def _counts(cases: list[dict]) -> dict:
             "archived_only": by_channel["archived_only"],
             "credited": credited, "by_channel": by_channel,
             "by_status": by_status}
+
+
+# ---------------- M522：披露 SLA 提醒 + 维护者活性预检 ----------------
+#
+# 交单不是"发出去就完事"：GHSA/CAN 走完流程少则两周、多则两月，没人盯就
+# 烂在 pending 里。这里只做**确定性节点提醒**，不做自动外发、不改 cases.json。
+
+SLA_STAGES = (
+    (30, "escalate", "止损：转 archived_only 或转 MITRE（附完整时间线）"),
+    (14, "switch_channel", "换通道/备用邮箱（GHSA 无回应时走 maintainer 私信）"),
+    (7, "first_followup", "首次跟进：在原线程 @ 维护者并补最小复现"),
+)
+SLA_ACTIVE_STATUSES = ("pending_review", "pending_triage")
+BOT_LOGINS = ("dependabot[bot]", "renovate[bot]", "github-actions[bot]",
+              "codecov[bot]", "Copilot")
+
+
+def _parse_day(value) -> "dt.date | None":
+    text = str(value or "").strip()
+    if len(text) < 10:
+        return None
+    try:
+        return dt.date.fromisoformat(text[:10])
+    except ValueError:
+        return None
+
+
+def _parse_ts(value) -> float | None:
+    """ISO-8601 / epoch → epoch 秒；无时区标记按 UTC 解释（与报告口径一致）。"""
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        day = _parse_day(text)
+        if day is None:
+            return None
+        parsed = dt.datetime(day.year, day.month, day.day)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.timestamp()
+
+
+def _today(now=None) -> "dt.date":
+    if now is None:
+        return dt.date.today()
+    if isinstance(now, dt.datetime):
+        return now.date()
+    if isinstance(now, dt.date):
+        return now
+    return dt.datetime.fromisoformat(str(now).replace("Z", "+00:00")).date()
+
+
+def evaluate_case_sla(cases, *, now=None) -> list[dict]:
+    """在途单子的 SLA 提醒（纯函数，按逾期天数降序）。
+
+    · 计时起点 = `last_followup_at`（若有），否则 `submitted_at`；
+    · `>=7d` 首次跟进、`>=14d` 换通道、`>=30d` 止损转档/转 MITRE；
+    · 只对 `pending_review` / `pending_triage` 生效，`archived` 不再提醒；
+    · 缺日期的单子给 `stage="unscheduled"`（先补台账，不猜天数）。
+    """
+    today = _today(now)
+    rows: list[dict] = []
+    for case in cases or []:
+        if not isinstance(case, dict):
+            continue
+        status = str(case.get("status") or "")
+        if status not in SLA_ACTIVE_STATUSES:
+            continue
+        base = _parse_day(case.get("last_followup_at")) \
+            or _parse_day(case.get("submitted_at"))
+        row = {
+            "case_id": str(case.get("case_id") or ""),
+            "status": status,
+            "channel": str(case.get("channel") or ""),
+            "external_id": str(case.get("external_id") or ""),
+            "base_date": base.isoformat() if base else "",
+        }
+        if base is None:
+            row.update({"days": 0, "stage": "unscheduled",
+                        "action": "补 submitted_at / last_followup_at"})
+            rows.append(row)
+            continue
+        days = max(0, (today - base).days)
+        stage, action = "none", ""
+        for threshold, name, text in SLA_STAGES:
+            if days >= threshold:
+                stage, action = name, text
+                break
+        row.update({"days": days, "stage": stage, "action": action})
+        rows.append(row)
+    rows.sort(key=lambda r: (-r["days"], r["case_id"]))
+    return rows
+
+
+def summarize_sla(alerts) -> dict:
+    """把 `evaluate_case_sla` 的结果压成看板计数（供 CLI/JSON 共用）。"""
+    buckets = {"T+30": 0, "T+14": 0, "T+7": 0, "on_track": 0, "unscheduled": 0}
+    for alert in alerts or []:
+        stage = str(alert.get("stage") or "")
+        if stage == "escalate":
+            buckets["T+30"] += 1
+        elif stage == "switch_channel":
+            buckets["T+14"] += 1
+        elif stage == "first_followup":
+            buckets["T+7"] += 1
+        elif stage == "unscheduled":
+            buckets["unscheduled"] += 1
+        else:
+            buckets["on_track"] += 1
+    buckets["total"] = len(alerts or [])
+    buckets["overdue"] = buckets["T+7"] + buckets["T+14"] + buckets["T+30"]
+    return buckets
+
+
+def check_maintainer_liveness(events_or_issues, *, now=None,
+                              window_days: int = 30,
+                              maintainer_logins=()) -> dict:
+    """外发前预检：目标仓近 `window_days` 天有没有**真人维护者**活动。
+
+    `events_or_issues` 每项至少要有 `actor`（或 `author`）与
+    `created_at`（或 `ts` / `committed_at`）；bot 与空 actor 一律不计。
+    给了 `maintainer_logins` 就只认名单内的人（区分"社区路人回复"）。
+    """
+    now_ts = _parse_ts(now) if now is not None else time.time()
+    if now_ts is None:
+        now_ts = time.time()
+    cutoff = now_ts - max(1, int(window_days)) * 86400
+    allowed = {str(x).lower() for x in (maintainer_logins or [])}
+    kept: list[tuple[float, str]] = []
+    skipped_bot = 0
+    for item in events_or_issues or []:
+        if not isinstance(item, dict):
+            continue
+        actor = str(item.get("actor") or item.get("author") or "").strip()
+        if not actor:
+            continue
+        low = actor.lower()
+        if low.endswith("[bot]") or low in {b.lower() for b in BOT_LOGINS}:
+            skipped_bot += 1
+            continue
+        if allowed and low not in allowed:
+            continue
+        ts = _parse_ts(item.get("created_at") or item.get("ts")
+                       or item.get("committed_at"))
+        if ts is None or ts < cutoff:
+            continue
+        kept.append((ts, actor))
+    kept.sort()
+    last_ts, last_actor = (kept[-1] if kept else (0.0, ""))
+    return {
+        "alive": bool(kept),
+        "count": len(kept),
+        "window_days": int(window_days),
+        "last_at": (dt.datetime.fromtimestamp(
+            last_ts, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if kept else ""),
+        "last_actor": last_actor,
+        "stale_days": (round((now_ts - last_ts) / 86400.0, 1)
+                       if kept else None),
+        "skipped_bot": skipped_bot,
+    }
 
 
 def render(data: dict, generated_at: str | None = None) -> str:
