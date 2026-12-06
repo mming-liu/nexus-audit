@@ -15,6 +15,28 @@ verdict 路由全覆盖 / 缓存指纹算法稳定 / 35 类补丁器就位 / PoC
 > 野战口径（`benchmarks/results/wild_hunt.json`）：**50 个真实开源仓库 /
 > 15,800 个入口 / 208 个独立根因 / 126 个跨仓簇（15 个多仓共现）**。
 
+## v1.5.45 函数 IR 与模块化收官（M525 → M528）
+
+- **M525 轻量函数 IR**（`core/slicer/ir.py`）：
+  - `FunctionIR`（只读 dataclass）：`language / name / annotations / params /
+    calls / string_literals / return_type / body_no_comments`；
+  - Python 走内置 `ast`（装饰器、形参、调用点、字符串常量精确分离），Java
+    优先可选 tree-sitter、缺失时走确定性词法状态机（剥注释保留字符串）；
+  - 三处串台高发点改为结构化读取：`hash` 非密码学判断用
+    `body_no_comments`、`regex_dos` 用 `calls` 确认真实正则调用点、
+    `authz` 用 `annotations` 读声明式鉴权注解。
+- **M526 `rule_detectors.py` 拆包**：13,905 行单文件 → 8 个内聚子模块
+  （`core/agents/detectors/`：common / java_web / web_output /
+  java_frameworks / java_authz / python_rules / solidity / web_misc，
+  最大 2,800 行）；原模块保留为**兼容 facade**，全部符号 re-export，
+  函数 `__globals__` 重绑定到 facade —— 猴子补丁与 import 路径 100% 不破坏；
+  正则卫生扫描按"共享命名空间"分组，detectors 子包跨文件引用不再误报死正则。
+- **M527 `cli.py` 瘦身**：7,233 行 → 3,372 行；doctor 12 段迁至
+  `core/doctor.py`（`run_doctor`），35 类补丁器与注册表迁至 `core/fixers/`；
+  `cli.py` 保留 `_fix_*` / `_verify_fixes_any` / `DOCTOR_PATCHERS` 兼容
+  re-export，`doctor [4/12]/[10/12]` 双向恒等与全部 `--fix` 冒烟不变。
+- **M528**：`[366]` 17 条正反例；Tier 1 离线基线 2,251 → 2,268。
+
 ## v1.5.44 双轨选仓与 worktree 双态（M521 → M524）
 
 - **M521 `git worktree` 自动双态执行器**（`core/sandbox/worktree_runner.py`）：
@@ -428,6 +450,10 @@ nexus-audit/
 | `core/context/policy_loader.py` | 策略词表加载（可选 pyyaml；坏配置逐组回退内置默认） |
 | `config/rules_policy.yaml` | 4 组纯策略词表（工具库 / 高敏写 / 哈希语境 / 对象存储） |
 | `core/sandbox/worktree_runner.py` | `git worktree` 自动双态执行（切两棵树 → 打补丁 → 验证 → 零残留清理） |
+| `core/slicer/ir.py` | 轻量函数 IR（注解/形参/调用/字符串/无注释正文） |
+| `core/agents/detectors/` | 规则实现子包（8 个内聚模块，`rule_detectors` 为兼容 facade） |
+| `core/doctor.py` | doctor 12 段自检（`run_doctor`，cli 委托调用） |
+| `core/fixers/` | 35 类补丁器实现与注册表（cli 兼容 re-export） |
 | `benchmarks/ab_votes.py` | 采样策略一致性 A/B：两种策略各跑 2 轮，比两轮之间的翻转数 |
 | `benchmarks/offline_baseline.py` | 对照组：纯 sink 关键词匹配 |
 

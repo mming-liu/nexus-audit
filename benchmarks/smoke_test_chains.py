@@ -125,9 +125,9 @@ COUNTS = {"n": 0}
 
 # Tier 1 断言数的离线基线：任何断言被悄悄跳过（缩水）都会在收尾处判红。
 # 新增/迁移断言时同步改这个数 —— 这是有意的"改基线要留痕"。
-# 2,251 = Tier 1 实际执行数（含「失败清单为空」与「未探测」两条，不含本行自检）。
-# v1.5.44 校准（+23：[365] M521–M524 回归锁）。
-TIER1_OFFLINE_BASELINE = 2251
+# 2,268 = Tier 1 实际执行数（含「失败清单为空」与「未探测」两条，不含本行自检）。
+# v1.5.45 校准（+17：[366] M525–M528 回归锁）。
+TIER1_OFFLINE_BASELINE = 2268
 
 
 def check(label: str, got, want) -> None:
@@ -8065,8 +8065,10 @@ try:
                                           ("MakerDAO", "flasky", "mall-tiny",
                                            "OZ Upgradeable", "My-Blog-layui"))),
           5)
+    _doc_src148 = ((ROOT / "cli.py").read_text(encoding="utf-8")
+                   + (ROOT / "core" / "doctor.py").read_text(encoding="utf-8"))
     check("M148：doctor 段数已改为 /10",
-          "== [10/12]" in (ROOT / "cli.py").read_text(encoding="utf-8"), True)
+          "== [10/12]" in _doc_src148, True)
     # 三个新类目**各自至少一门语言**判得出来：缺口只许落在不适用的语言上，
     # 不允许出现"整类一条判据都跑不出来"的假覆盖。
 # [Tier 2] L8978-9006 已迁出：# M507：干净克隆无 reference_repos 时 matrix 不产出 JSON，这里跳过
@@ -16278,6 +16280,146 @@ _r522live = subprocess.run(
 _s522live = json.loads((_M522 / "stats2.json").read_text(encoding="utf-8"))
 check("M522：stats --activity-json 输出维护者活性",
       (_r522live.returncode, _s522live["liveness"]["alive"]), (0, True))
+
+# ================= [366] M525–M528：v1.5.45 回归锁 =================
+print("\n[366] M525–M528：FunctionIR / 模块化拆分 / 兼容 re-export")
+
+from core.slicer.ir import extract_function_ir as _ir366      # noqa: E402
+
+_PY366 = '''# hashlib.md5(comment-only)
+import hashlib
+@login_required
+@app.route("/delete")
+def delete_user(request, uid):
+    s = "re.compile(not_a_call)"
+    h = hashlib.md5(request.GET["x"].encode()).hexdigest()
+    return h
+'''
+_py_ir = _ir366(_PY366)
+check("M525：Python IR 分离注解/形参/调用/字符串",
+      (_py_ir.name, _py_ir.annotations, _py_ir.params,
+       "hashlib.md5" in _py_ir.calls,
+       any("re.compile" in c for c in _py_ir.calls),
+       "re.compile(not_a_call)" in _py_ir.string_literals),
+      ("delete_user", ["@login_required", '@app.route("/delete")'],
+       ["request", "uid"], True, False, True))
+check("M525：Python 注释不进 body_no_comments",
+      ("hashlib.md5(comment-only)" in _py_ir.body_no_comments,
+       "@login_required" in _py_ir.body_no_comments), (False, False))
+
+_JAVA366 = '''// hashlib.md5(comment-only)
+@RestController
+public class C {
+  @PreAuthorize(
+     "hasRole('ADMIN')"
+  )
+  @PostMapping("/x")
+  public String save(@RequestParam String id) {
+     // Pattern.compile(comment-only)
+     Pattern p = Pattern.compile(id);
+     String s = "re.compile(string_only)";
+     return p.matcher(s).matches() ? "1" : "0";
+  }
+}
+'''
+_java_ir = _ir366(_JAVA366, "java")
+check("M525：Java IR 多行注解/形参/返回类型",
+      (_java_ir.name, _java_ir.return_type, _java_ir.params,
+       any(a.startswith("@PreAuthorize") for a in _java_ir.annotations)),
+      ("save", "String", ["id"], True))
+check("M525：注释与字符串里的调用不进 calls",
+      ("Pattern.compile" in _java_ir.calls,
+       "p.matcher" in _java_ir.calls,
+       any("re.compile" in c for c in _java_ir.calls)),
+      (True, True, False))
+check("M525：Java 字符串字面量被单独提取",
+      "re.compile(string_only)" in _java_ir.string_literals, True)
+check("M525：body_no_comments 剥注释与声明头注解",
+      ("comment-only" in _java_ir.body_no_comments,
+       "@PreAuthorize" in _java_ir.body_no_comments), (False, False))
+
+# hash 判据的等价替换：IR 视图 == 旧注解行剥离（无注释输入时逐字一致）
+_H366 = ("@Auth\npublic String save(MultipartFile tempFile) {\n"
+         "    String s = DigestUtils.md5Hex(tempFile.getBytes());\n"
+         "    return s + \".png\";\n}\n")
+check("M525：IR body_no_comments 与旧 _hash_body_view 等价",
+      _ir366(_H366, "java").body_no_comments, _rd130._hash_body_view(_H366))
+
+# regex_dos：字符串/注释不再是调用点
+from core.agents.rule_detectors import regex_dos_verdict as _rdos366  # noqa: E402
+check("M525：字符串里的 re.compile 不算调用点",
+      _rdos366('def f(request):\n    return "re.compile(request.args)"\n'),
+      None)
+check("M525：真实 re.compile(形参) 仍判 True",
+      _rdos366('def f(request, pattern):\n'
+               '    return re.compile(pattern).search(request.args["x"])\n'),
+      True)
+check("M525：PasswordEncoder.matches 不误判 regex_dos",
+      _rdos366('public void f(String raw){ passwordEncoder.matches(raw, enc); }'),
+      False)
+
+# M526/M527：子模块独立导入 + 兼容 re-export
+import importlib as _il366                                    # noqa: E402
+_mods366 = ["core.agents.detectors.common", "core.agents.detectors.java_web",
+            "core.agents.detectors.web_output",
+            "core.agents.detectors.java_frameworks",
+            "core.agents.detectors.java_authz",
+            "core.agents.detectors.python_rules",
+            "core.agents.detectors.solidity",
+            "core.agents.detectors.web_misc", "core.doctor", "core.fixers"]
+_ok366 = 0
+for _m366 in _mods366:
+    try:
+        _il366.import_module(_m366)
+        _ok366 += 1
+    except Exception:                                         # noqa: BLE001
+        pass
+check("M526/M527：拆分后的子模块可独立导入", _ok366, len(_mods366))
+
+import cli as _cli366                                         # noqa: E402
+check("M527：cli 兼容 re-export 补丁器与验证入口",
+      (len(_cli366.DOCTOR_PATCHERS) >= 35,
+       callable(_cli366._verify_fixes_any),
+       callable(getattr(_cli366, "_fix_sqli_targets", None))),
+      (True, True, True))
+check("M526：rule_detectors 兼容 re-export 且 globals 绑定 facade",
+      (callable(_rd130.verdict),
+       _rd130.verdict.__globals__ is vars(_rd130),
+       _rd130._looks_python.__globals__ is vars(_rd130)),
+      (True, True, True))
+_orig366 = _rd130._HASH_NON_SECURITY_CONTEXT_RE
+_rd130._HASH_NON_SECURITY_CONTEXT_RE = re.compile("__never__")
+_patched366 = _rd130._weak_hash_is_non_security(
+    "hashlib.md5(x)", "hashlib.md5(etag)")
+_rd130._HASH_NON_SECURITY_CONTEXT_RE = _orig366
+check("M526：猴子补丁对拆分后的实现仍生效",
+      (_patched366, _rd130._weak_hash_is_non_security(
+          "hashlib.md5(x)", "hashlib.md5(etag)")), (False, True))
+
+# M528：行数对比 + doctor 覆盖
+def _lines366(rel: str) -> int:
+    return len((ROOT / rel).read_text(encoding="utf-8").splitlines())
+
+
+_det366 = sorted((ROOT / "core" / "agents" / "detectors").glob("*.py"))
+check("M528：拆分后 cli / rule_detectors / detectors 行数显著下降",
+      (_lines366("cli.py") < 4000,
+       _lines366("core/agents/rule_detectors.py") < 300,
+       max(_lines366(p.relative_to(ROOT).as_posix()) for p in _det366) < 4000,
+       _lines366("core/doctor.py") < 1500),
+      (True, True, True, True))
+from core.agents import regex_audit as _ra366                 # noqa: E402
+_aud366 = _ra366.audit_paths(sorted(
+    p.relative_to(ROOT).as_posix()
+    for p in (ROOT / "core").rglob("*.py")))
+check("M526：正则卫生扫描覆盖 detectors 子包且零问题",
+      (_aud366.modules >= 67, _aud366.top_level_regexes >= 489,
+       any("core/agents/detectors/" in m
+           for m in _ra366.DOCTOR_REGEX_MODULES),
+       len(_aud366.issues)), (True, True, True, 0))
+check("M527：cli doctor 委托 core.doctor.run_doctor",
+      "from core.doctor import run_doctor"
+      in (ROOT / "cli.py").read_text(encoding="utf-8"), True)
 
 check("M148：失败清单为空", len(FAILS), 0)
 
