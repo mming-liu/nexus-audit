@@ -356,10 +356,12 @@ _HASH_USED_FOR_SECURITY_FALSE_RE = re.compile(
 # M488：内容寻址/文件去重命名词。ani-rss 的
 # `String s = SecureUtil.md5(tempFile); String saveName = s + "." + extName;`
 # 一行之内就把"哈希 = 落盘名"说清楚了，窗口取 [i-1 .. i+2] 即可覆盖。
-_HASH_NON_SECURITY_CONTEXT_RE = re.compile(
-    r"cache|etag|W/\"|fingerprint|content_hash|checksum|dedup|"
-    r"saveName|fileName|extName|tempFile|MultipartFile|fileKey|objectKey|"
-    r"redisKey|queryCondition", re.I)
+# M518：词表移到 `config/rules_policy.yaml`（non_security_hash_context）；
+# 缺 pyyaml 时由 policy_loader 内置解析器读同一份文件，坏配置回退内置默认。
+from core.context import policy_loader as _policy_loader      # noqa: E402
+
+_HASH_NON_SECURITY_CONTEXT_RE = _policy_loader.build_regex(
+    "non_security_hash_context", policy=_policy_loader.load_policy(warn=False))
 # M488：`auth` 必须按词首匹配 —— MovieClaw theme_file 只是抛了
 # `UnauthorizedException`（"Unauthorized" 里的 auth 不在词首），却把整条
 # ETag 的 md5 判成密码学用途。`oauth` 仍单列（它本身不含 \bauth）。

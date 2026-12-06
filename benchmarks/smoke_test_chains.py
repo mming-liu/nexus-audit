@@ -125,9 +125,9 @@ COUNTS = {"n": 0}
 
 # Tier 1 断言数的离线基线：任何断言被悄悄跳过（缩水）都会在收尾处判红。
 # 新增/迁移断言时同步改这个数 —— 这是有意的"改基线要留痕"。
-# 2,207 = Tier 1 实际执行数（含「失败清单为空」与「未探测」两条，不含本行自检）。
-# v1.5.42 校准（+22：M295 沙箱 1 + [363] 21）。
-TIER1_OFFLINE_BASELINE = 2207
+# 2,228 = Tier 1 实际执行数（含「失败清单为空」与「未探测」两条，不含本行自检）。
+# v1.5.43 校准（+21：[364] M517–M520 回归锁）。
+TIER1_OFFLINE_BASELINE = 2228
 
 
 def check(label: str, got, want) -> None:
@@ -15606,6 +15606,7 @@ _r514 = subprocess.run(
      "--test-file", "test_security.py",
      "--test-command", f'"{sys.executable}" test_security.py',
      "--events", str(_M514_EV), "--evidence-dir", str(_M514_EVD),
+     "--db", str(_M514 / "verify_state.db"),
      "--json", str(_M514_JSON)],
     capture_output=True, text=True, encoding="utf-8", errors="replace")
 check("M514：verify-finding pre FAIL + post PASS → exit 0",
@@ -15624,7 +15625,8 @@ _r514b = subprocess.run(
      "--finding-key", "acme/app|authz|delete", "--tier", "A2",
      "--pre-dir", str(_M514_PRE), "--post-dir", str(_M514_POST),
      "--test-file", "test_security.py",
-     "--events", str(_M514_EV), "--evidence-dir", str(_M514_EVD)],
+     "--events", str(_M514_EV), "--evidence-dir", str(_M514_EVD),
+     "--db", str(_M514 / "verify_state2.db")],
     capture_output=True, text=True, encoding="utf-8", errors="replace")
 check("M514：非 A1 档位 → exit 1 且不执行（skipped_non_a1）",
       (_r514b.returncode, "skipped_non_a1" in (_r514b.stdout or "")),
@@ -15649,7 +15651,8 @@ _r514c = subprocess.run(
      "--case-id", "99_demo", "--status", "pending_triage",
      "--external-id", "GHSA-AAAA-BBBB-CCCC", "--note", "smoke",
      "--cases", str(_M514_CASES), "--portfolio", str(_M514_PORT),
-     "--events", str(_M514_CASES_EV), "--today", "2026-12-06"],
+     "--events", str(_M514_CASES_EV), "--db", str(_M514 / "case_state.db"),
+     "--today", "2026-12-06"],
     capture_output=True, text=True, encoding="utf-8", errors="replace")
 _c514 = json.loads(_M514_CASES.read_text(encoding="utf-8"))
 _c514_case = _c514["cases"][0]
@@ -15779,6 +15782,221 @@ check("M515：远程 MCP 高危项 impact 高于同类基线（95 → 100）",
       min(100, _lhr360._CATEGORY_IMPACT["cmdi"] + 14))
 check("M515：同样的记录若未远程暴露则不提权（仍 A2）",
       _lhr360.value_tier({**_m515_s3, "mcp_remote_exposed": False}), "A2")
+
+# ================= [364] M517–M520：v1.5.43 回归锁 =================
+print("\n[364] M517–M520：SQLite 状态层 / 策略配置 / 复核门标 / stats")
+
+# ---- M517①：五表建表 + 幂等 sync_from_files ----
+from core.context import state_store as _store364               # noqa: E402
+_M517 = Path(_ws_mkdtemp("smoke_m517_"))
+_M517_DB = _M517 / "state.db"
+_conn364 = _store364.connect(_M517_DB)
+_tables364 = {row[0] for row in _conn364.execute(
+    "SELECT name FROM sqlite_master WHERE type='table'")}
+_conn364.close()
+check("M517：五张核心表全部建出（幂等建表）",
+      sorted(_tables364 & {"targets", "scans", "findings", "events",
+                           "cases"}),
+      ["cases", "events", "findings", "scans", "targets"])
+
+_M517_CASES = _M517 / "cases.json"
+_M517_CASES.write_text(json.dumps({"schema_version": 1,
+                                   "updated_at": "2026-12-01", "cases": [
+    {"case_id": "01_demo", "slug": "acme/app", "cwe": "CWE-89",
+     "channel": "mitre", "external_id": "CAN-1", "status": "pending_review",
+     "submitted_at": "2026-12-01", "last_followup_at": "",
+     "closed_with_credit": False,
+     "kit_path": "cve_submission_kit/01_metasfresh.md"}]},
+                                  ensure_ascii=False), encoding="utf-8")
+_M517_EV = _M517 / "events.jsonl"
+_M517_EV.write_text(
+    json.dumps({"ts": "2026-12-01T00:00:00+0800", "finding_key": "acme/app|sqli|A.run",
+                "from_status": "new", "to_status": "ZERO_RECORD_FRESH",
+                "actor": "human", "note": "fixture"}) + "\n", encoding="utf-8")
+_M517_DAILY = _M517 / "daily_hunt.json"
+_M517_DAILY.write_text(json.dumps({
+    "daily": {"started_at": "2026-12-06 00:00:00",
+              "generated_at": "2026-12-06 00:01:00",
+              "candidates": 1, "scanned": 1, "skipped": 0, "failed": 0,
+              "board_a": 1, "board_b": 0},
+    "summary": {"board_a": 1, "board_b": 0, "needs_review": True},
+    "records": [{
+        "slug": "acme/app", "repo": "app", "category": "sqli",
+        "unit": "A.run", "file": "A.java", "line": 3,
+        "entry_kind": "http", "status": "ZERO_RECORD_FRESH",
+        "head_sha": "a" * 40, "head_commit_date": "2026-12-01",
+        "head_age_days": 5.0, "stale": False,
+        "permalink": "https://github.com/acme/app/blob/" + "a" * 40 + "/A.java#L3",
+        "has_security_md": True, "has_published_ghsa": False,
+        "matched_ids": [], "checked_at": "2026-12-06 00:00:00"}],
+}, ensure_ascii=False), encoding="utf-8")
+
+
+def _sync517():
+    return _store364.sync_from_files(cases_path=_M517_CASES,
+                                     events_path=_M517_EV,
+                                     daily_json_path=_M517_DAILY,
+                                     db_path=_M517_DB)
+
+
+_c517a = _sync517()
+_c517b = _sync517()
+check("M517：sync_from_files 幂等（连导两遍行数不膨胀）",
+      (_c517a == _c517b, _c517b["cases"], _c517b["events"],
+       _c517b["scans"], _c517b["findings"]), (True, 1, 1, 1, 1))
+check("M517：targets 从 records 派生（SECURITY.md 就绪度）",
+      _c517b["targets"], 1)
+
+# ---- M517②：daily_hunt / case-update 双写临时库（不碰实盘 .state）----
+_M517_HUNT_DB = _M517 / "hunt.db"
+_M517_REPO = Path(_ws_mkdtemp("smoke_m517_repo_"))
+(_M517_REPO / "src").mkdir(parents=True)
+(_M517_REPO / "src" / "UserController.java").write_text(
+    "package com.acme;\n@RestController\npublic class UserController {\n"
+    "  @Autowired private JdbcTemplate jdbcTemplate;\n"
+    "  @GetMapping(\"/list\")\n  public Object list(String name) {\n"
+    "    return jdbcTemplate.queryForList(\"select * from t_user where name='\""
+    " + name + \"'\");\n  }\n}\n", encoding="utf-8")
+for _a in (["init", "-q"], ["config", "user.email", "s@e.com"],
+           ["config", "user.name", "s"], ["add", "."],
+           ["commit", "-qm", "init"]):
+    subprocess.run(["git", *_a], cwd=_M517_REPO, check=True,
+                   capture_output=True, text=True)
+
+
+def _fresh517(*_a, **_k):
+    return {"status": "ZERO_RECORD_FRESH", "matched_ids": [], "sources": {},
+            "evidence_urls": [], "checked_at": "", "coverage": {}}
+
+
+def _hunt517():
+    return daily_hunt.run(
+        limit=1, state_path=_M517 / "hunt_state.json",
+        report=_M517 / "R.md", json_path=_M517 / "R.json",
+        packs_dir=_M517 / "packs", db_path=_M517_HUNT_DB,
+        scout_fn=lambda **kw: {"ok": True, "source": "github_search",
+                               "items": [{"slug": "acme/m517"}]},
+        sync_fn=lambda s: {"status": "OK", "path": str(_M517_REPO)},
+        dedup_fn=_fresh517)
+
+
+_r517a = _hunt517()
+_conn517 = _store364.connect(_M517_HUNT_DB)
+_sc517 = int(_conn517.execute("SELECT COUNT(*) FROM scans").fetchone()[0])
+_fd517 = int(_conn517.execute("SELECT COUNT(*) FROM findings").fetchone()[0])
+_tg517 = int(_conn517.execute("SELECT COUNT(*) FROM targets").fetchone()[0])
+_conn517.close()
+check("M517：daily_hunt 双写 → scans/findings/targets 各 1 行",
+      (_r517a["daily"].get("db_written"), _sc517, _fd517, _tg517),
+      (True, 1, 1, 1))
+_r517b = _hunt517()
+_conn517 = _store364.connect(_M517_HUNT_DB)
+_fd517b = int(_conn517.execute("SELECT COUNT(*) FROM findings").fetchone()[0])
+_conn517.close()
+check("M517：同 HEAD 二跑 findings 不膨胀", _fd517b, 1)
+_r517c = subprocess.run(
+    [sys.executable, str(ROOT / "cli.py"), "case-update",
+     "--case-id", "01_demo", "--status", "pending_triage", "--note", "m517",
+     "--cases", str(_M517_CASES), "--portfolio", str(_M517 / "P.md"),
+     "--events", str(_M517_EV), "--db", str(_M517_DB), "--today", "2026-12-06"],
+    capture_output=True, text=True, encoding="utf-8", errors="replace")
+_conn517 = _store364.connect(_M517_DB)
+_case_row = _conn517.execute(
+    "SELECT status FROM cases WHERE case_id='01_demo'").fetchone()
+_conn517.close()
+check("M517：case-update 双写 → cases.status 同步",
+      (_r517c.returncode, _case_row[0] if _case_row else None),
+      (0, "pending_triage"))
+check("M517：默认路径库未被创建（沙箱注入生效）",
+      (ROOT / ".state" / "nexus.db").is_file(), False)
+
+# ---- M518：policy_loader 正常加载 + 坏配置/缺文件回退 ----
+from core.context import policy_loader as _pl364              # noqa: E402
+_pol364 = _pl364.load_policy()
+check("M518：配置与内置默认逐组一致（行为零漂移）",
+      all(_pol364[g] == _pl364.DEFAULTS[g] for g in
+          ("tool_lib_patterns", "tool_lib_ide_prefixes",
+           "non_security_hash_context", "object_storage_upload_hints",
+           "high_sens_mutating_keywords")), True)
+_pol_missing = _pl364.load_policy(path=_M517 / "nope.yaml", warn=False)
+check("M518：文件缺失 → 回退默认且不抛异常",
+      _pol_missing["tool_lib_patterns"] == _pl364.DEFAULTS["tool_lib_patterns"],
+      True)
+_M518_BAD = _M517 / "bad.yaml"
+_M518_BAD.write_text("non_security_hash_context:\n  - \"(\"\n", encoding="utf-8")
+_pol_bad = _pl364.load_policy(path=_M518_BAD, warn=False)
+check("M518：坏正则逐组回退（其余组照常）",
+      _pol_bad["non_security_hash_context"]
+      == _pl364.DEFAULTS["non_security_hash_context"], True)
+check("M518：无 pyyaml 时内置解析器可读同一份 YAML",
+      _pl364.parse_minimal_yaml(
+          "tool_lib_ide_prefixes:\n  - ide\n  - vscode\n")["tool_lib_ide_prefixes"],
+      ["ide", "vscode"])
+check("M518：词表编译结果与历史正则等价（抽样 5 例）",
+      [bool(_pl364.build_regex("non_security_hash_context", policy=_pol364)
+            .search(t)) for t in ("etag", 'W/"x"', "fileKey", "zzz", "dedup")],
+      [True, True, True, False, True])
+
+# ---- M519：needs_review 正反例 ----
+_A1_REC = {"slug": "acme/a1", "repo": "a1", "category": "cmdi",
+           "unit": "run", "file": "A.java", "line": 1,
+           "status": "ZERO_RECORD_FRESH", "head_sha": "a" * 40,
+           "permalink": "https://github.com/acme/a1/blob/" + "a" * 40 + "/A.java#L1",
+           "head_commit_date": "2026-12-01", "head_age_days": 5.0,
+           "stale": False, "has_security_md": True, "matched_ids": [],
+           "checked_at": "2026-12-06 00:00:00", "affected_routes": 1}
+check("M519：空盘日（A1=0 / 无失败）→ needs_review=False",
+      _lhr360.compute_needs_review([], {"failed": 0}),
+      {"needs_review": False, "reasons": []})
+_rev_a1 = _lhr360.compute_needs_review([_A1_REC], {"failed": 0})
+check("M519：A1≥1 → needs_review=True 且带原因",
+      (_rev_a1["needs_review"], "A1=1" in _rev_a1["reasons"]), (True, True))
+_rev_fail = _lhr360.compute_needs_review([], {"failed": 2})
+check("M519：failed>0 → needs_review=True（原因含 failed）",
+      (_rev_fail["needs_review"], "failed=2" in _rev_fail["reasons"]),
+      (True, True))
+_B_RADAR = {"slug": "acme/b", "repo": "b", "category": "authz",
+            "unit": "RefundController.deleteUser", "file": "R.java",
+            "line": 1, "status": "UNKNOWN", "head_sha": "b" * 40,
+            "permalink": "https://github.com/acme/b/blob/" + "b" * 40 + "/R.java#L1",
+            "head_commit_date": "2026-12-01", "head_age_days": 5.0,
+            "stale": False, "noise_code": "UNVERIFIED_WILD_AUTHZ"}
+_rev_radar = _lhr360.compute_needs_review(
+    [_B_RADAR], {"failed": 0})
+check("M519：B 板高敏雷达（远程可达）→ needs_review=True",
+      (_rev_radar["needs_review"],
+       any("B板远程高敏雷达" in x for x in _rev_radar["reasons"])),
+      (True, True))
+
+# ---- M519②：cli.py stats --json（沙箱库，不建实盘 .state）----
+_M519_JSON = _M517 / "stats.json"
+_r519 = subprocess.run(
+    [sys.executable, str(ROOT / "cli.py"), "stats",
+     "--db", str(_M517_DB), "--refresh",
+     "--cases", str(_M517_CASES), "--events", str(_M517_EV),
+     "--daily-json", str(_M517_DAILY), "--json", str(_M519_JSON)],
+    capture_output=True, text=True, encoding="utf-8", errors="replace")
+_s519 = json.loads(_M519_JSON.read_text(encoding="utf-8"))
+check("M519：stats --json 计数正确（轮次/分档/闭环）",
+      (_r519.returncode, _s519["scan_runs"], _s519["tiers"]["A1"],
+       _s519["cases"]["submitted"], _s519["cases"]["closure_rate"]),
+      (0, 1, 1, 1, 0.0))
+check("M519：stats 不创建实盘 .state 库",
+      (ROOT / ".state" / "nexus.db").is_file(), False)
+# M519：门标必须同时进「报告头」与「JSON summary」（空盘日可静默归档的凭证）。
+# 本轮夹具是无 SECURITY.md 证据的 sqli → A2（不是 A1），正好验证"无异常 → 不叫人"。
+_j517 = json.loads((_M517 / "R.json").read_text(encoding="utf-8"))
+check("M519：daily_hunt.json summary 落 needs_review=false（A2 日无需复核）",
+      (_j517["summary"]["needs_review"],
+       _j517["summary"].get("needs_review_reasons")), (False, []))
+check("M519：报告头写「无需人工复核」",
+      "无需人工复核" in (_M517 / "R.md").read_text(encoding="utf-8"), True)
+_hdr519 = daily_hunt._header(
+    [], {}, days=14, languages=["java", "python", "solidity"], evicted=[],
+    summary={"total": 0, "board_a": 0, "board_b": 0}, blocked=0,
+    review={"needs_review": True, "reasons": ["A1=1"]})
+check("M519：需要复核时报告头带原因",
+      ("人工复核：**需要**" in _hdr519 and "A1=1" in _hdr519), True)
 
 check("M148：失败清单为空", len(FAILS), 0)
 

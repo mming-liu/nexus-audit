@@ -21,6 +21,10 @@ benchmarks/results/.slice_cache/
 # 干净克隆里跑一遍冒烟就多出一个未追踪的 .tmp/ —— 必须随仓库一起忽略）
 .tmp/
 
+# M517：SQLite 状态库是派生索引（可从 cases.json / events.jsonl /
+# daily_hunt.json 重建），不入库。
+.state/
+
 # 本地工作区配置（记忆/会话数据）
 .workbuddy/
 

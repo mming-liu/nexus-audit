@@ -194,11 +194,14 @@ class TwoStateVerifier:
 
     def __init__(self, executor=None, python: str | None = None,
                  evidence_dir: Path | str | None = None,
-                 events_path: Path | str | None = None):
+                 events_path: Path | str | None = None,
+                 db_path: Path | str | None = None):
         self.executor = executor or LocalExecutor()
         self.python = python
         self.evidence_dir = evidence_dir
         self.events_path = events_path
+        # M517：可选 SQLite 双写；None = 不写库（冒烟/库调用默认安全）。
+        self.db_path = db_path
 
     # ---- 公共入口 -------------------------------------------------
     def verify(self, *, pre_patch_dir: Path | str | None = None,
@@ -349,7 +352,7 @@ class TwoStateVerifier:
         try:
             from tools.finding_events import append_event
             target = events_path or self.events_path
-            append_event(
+            record = append_event(
                 result.finding_key, "unverified",
                 result.verification_status, actor="verifier",
                 ts=result.ts,
@@ -363,6 +366,15 @@ class TwoStateVerifier:
             # 审计写失败不改变验证结论，但必须留痕。
             result.reason = (result.reason + f"; event_append_failed: "
                              f"{type(e).__name__}").strip("; ")
+            return
+        # M517：可选双写 SQLite（与 JSONL 同一行事实；失败不改变结论）。
+        db_path = self.db_path
+        if db_path is not None:
+            try:
+                from core.context import state_store
+                state_store.save_event(db_path, record)
+            except Exception:                               # noqa: BLE001
+                pass
 
 
 class WebDockerVerifier:

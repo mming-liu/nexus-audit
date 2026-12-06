@@ -15,6 +15,31 @@ verdict 路由全覆盖 / 缓存指纹算法稳定 / 35 类补丁器就位 / PoC
 > 野战口径（`benchmarks/results/wild_hunt.json`）：**50 个真实开源仓库 /
 > 15,800 个入口 / 208 个独立根因 / 126 个跨仓簇（15 个多仓共现）**。
 
+## v1.5.43 状态层与策略解耦（M517 → M520）
+
+- **M517 单文件 SQLite 状态层**（`core/context/state_store.py`）：
+  - 五表 `targets / scans / findings / events / cases`，幂等建表 + 基础索引；
+  - `sync_from_files()` 把 `cases.json`、`finding_events.jsonl`、
+    `daily_hunt.json` 幂等入库（连跑两遍行数不膨胀，事件表靠唯一键去重）；
+  - 可选双写：`daily_hunt.run(db_path=…)`、`cli.py case-update`、
+    `TwoStateVerifier(db_path=…)`。默认 `None` = 测试/库调用不碰库，
+    实盘入口显式传 `.state/nexus.db`（`NEXUS_STATE_DB` / `--db` 可覆盖）。
+    JSON / Markdown 产物格式 100% 不变，库只是可重建的派生索引。
+- **M518 策略词表配置化**（`config/rules_policy.yaml` + `policy_loader.py`）：
+  - 四组纯策略词表抽离：`tool_lib_patterns` / `high_sens_mutating_keywords` /
+    `non_security_hash_context` / `object_storage_upload_hints`；
+  - 缺 `pyyaml` 时用内置轻量 YAML 解析器读同一份文件；文件缺失 / 字段为空 /
+    正则编译失败 → 逐组回退内置默认并打 warning，不崩溃；
+  - 与历史硬编码**逐字等价**（OWASP 1,355 / 复现 sha256 均已核对）。
+- **M519 异常驱动复核门标 + `cli.py stats`**：
+  - `compute_needs_review()` 只在 A1≥1、B 板远程高敏雷达、`failed>0`、
+    A 板版本未验证、查重不完整时置 `true` 并给出原因；
+  - 空盘日报告头与 `daily_hunt.json` 的 `summary` 显式写
+    `needs_review: false`（无需人工复核），不再每天空过盘；
+  - `python cli.py stats [--json] [--db …]`：扫描轮次、A1/A2/A3 分布、
+    8 单闭环率、状态/渠道分布、有 `SECURITY.md` 仓占比（库不存在时内存现算）。
+- **M520**：`[364]` 21 条正反例；Tier 1 离线基线 2,207 → 2,228。
+
 ## v1.5.42 闭环接线（M513 → M516）
 
 - **M513 两个跨平台 Bug**：
@@ -372,6 +397,9 @@ nexus-audit/
 | `benchmarks/smoke_repos_suite.py` | Tier 2 真实开源仓集成断言（缺仓逐组 SKIP，pre-push 按目录存在与否调用） |
 | `tools/finding_events.py` | 交单事件流（append-only，actor=human/verifier/daily_hunt） |
 | `tools/build_case_portfolio.py` | `cases.json` → `docs/CASE_PORTFOLIO.md`（脱敏资产索引，`--check` 门禁） |
+| `core/context/state_store.py` | 单文件 SQLite 状态层（`.state/nexus.db`，可重建的派生索引） |
+| `core/context/policy_loader.py` | 策略词表加载（可选 pyyaml；坏配置逐组回退内置默认） |
+| `config/rules_policy.yaml` | 4 组纯策略词表（工具库 / 高敏写 / 哈希语境 / 对象存储） |
 | `benchmarks/ab_votes.py` | 采样策略一致性 A/B：两种策略各跑 2 轮，比两轮之间的翻转数 |
 | `benchmarks/offline_baseline.py` | 对照组：纯 sink 关键词匹配 |
 

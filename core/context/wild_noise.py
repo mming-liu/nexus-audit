@@ -37,6 +37,7 @@ import re
 from pathlib import Path
 
 from core.agents.rule_detectors import python_entry_sql_sink, ws_auth_guard
+from core.context import policy_loader as _policy_loader
 
 DEMO_CONTROLLER = "DEMO_CONTROLLER"
 PUBLIC_READONLY_ENDPOINT = "PUBLIC_READONLY_ENDPOINT"
@@ -1312,9 +1313,11 @@ _MODEL_WEIGHT_UPLOAD_RE = re.compile(
 # M476：上传物持久化到**外部对象存储**（腾讯 COS / 阿里 OSS / AWS S3 /
 # MinIO SDK）—— 本应用没有把上传目录挂成静态资源，按扩展名拿不到同源页面。
 # yu-picture 的 `cosManager.putObject(filepath, file)` 即此形态。
-_OBJECT_STORAGE_UPLOAD_RE = re.compile(
-    r"(?i)\b(?:putObject|putObjectRequest|cosClient|cosManager|ossClient|"
-    r"s3Client|minioClient|uploadObject)\b")
+# M518：词表移到 `config/rules_policy.yaml`（object_storage_upload_hints）。
+_OBJECT_STORAGE_UPLOAD_RE = _policy_loader.build_regex(
+    "object_storage_upload_hints",
+    template=r"(?i)\b(?:{alts})\b", flags=0,
+    policy=_policy_loader.load_policy(warn=False))
 # M475：自定义角色注解（`@AuthCheck(mustRole = ...ADMIN...)` 等）+ 同仓 AOP
 # 实锤。只认"注解带 mustRole/role(s)/authority/permission 且值为 ADMIN"，
 # 且仓内确有 `@Around("@annotation(...)")` 切面做角色比较或拒绝。

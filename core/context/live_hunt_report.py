@@ -448,6 +448,80 @@ def mcp_remote_escalation(rec: dict) -> bool:
                  or cat in ("unrestricted_upload", "arbitrary_file_delete")))
 
 
+# M519：被降噪层判成"本地/回环"的 noise_code —— 这些不是远程暴露面。
+_LOCAL_NOISE_CODES = frozenset({
+    "LOCAL_LOOPBACK_ONLY", "LOCAL_UNIX_SOCKET_SERVER",
+    "AUTHENTICATED_LOCAL_ONLY", "LOCAL_MCP_STDIO_ONLY",
+})
+
+
+def is_remote_exposed(rec: dict) -> bool:
+    """M519：这条记录是否代表"远程可达"的入口。
+
+    有显式 MCP 暴露结论就按它；否则看降噪码 —— 被判成本地/回环的码不算
+    远程暴露，其余（含没判定过）按"未证明本地"处理。
+    """
+    exposed = rec.get("mcp_remote_exposed")
+    if exposed is True:
+        return True
+    if exposed is False:
+        return False
+    return str(rec.get("noise_code") or "") not in _LOCAL_NOISE_CODES
+
+
+def compute_needs_review(records: list[dict],
+                         daily_meta: dict | None = None) -> dict:
+    """M519：异常驱动复核门标（确定性纯函数）。
+
+    只有**下面任一**成立才需要人工过盘，否则空盘日直接静默归档：
+      · A1 条数 ≥ 1；
+      · B 板高敏写雷达（`UNVERIFIED_WILD_AUTHZ` + 破坏性/权限/凭据写，
+        权重 ≥3）里出现远程可达项，或 B 板出现远程暴露的 MCP 高危项；
+      · 本轮 `failed > 0`；
+      · A 板存在 `version_verified == False`（版本证据没回填）；
+      · 查重不完整（`incomplete_dedup > 0`，NVD/GitHub 限流留下的洞）。
+
+    返回 `{"needs_review": bool, "reasons": [...]}`，reasons 是给人看的
+    短标签（进报告头与 JSON summary，便于一眼知道为什么被叫醒）。
+    """
+    daily = daily_meta if isinstance(daily_meta, dict) else {}
+    reasons: list[str] = []
+    rows = [r for r in (records or []) if isinstance(r, dict)]
+
+    a1_count = sum(1 for r in rows if value_tier(r) == "A1")
+    if a1_count:
+        reasons.append(f"A1={a1_count}")
+
+    radar_b = 0
+    for r in rows:
+        if _board(r) != B or not is_remote_exposed(r):
+            continue
+        cat = str(r.get("category") or "").lower()
+        if _is_mcp_remote(r) and cat in MCP_REMOTE_HIGH_RISK:
+            radar_b += 1
+            continue
+        if (str(r.get("noise_code") or "") == RADAR_NOISE_CODE
+                and _radar_weight(r)[0] >= 3):
+            radar_b += 1
+    if radar_b:
+        reasons.append(f"B板远程高敏雷达={radar_b}")
+
+    failed = int(daily.get("failed") or 0)
+    if failed > 0:
+        reasons.append(f"failed={failed}")
+
+    unverified = sum(1 for r in rows
+                     if _board(r) == A and r.get("version_verified") is False)
+    if unverified:
+        reasons.append(f"A板版本未验证={unverified}")
+
+    incomplete = int(daily.get("incomplete_dedup") or 0)
+    if incomplete > 0:
+        reasons.append(f"查重不完整={incomplete}")
+
+    return {"needs_review": bool(reasons), "reasons": reasons}
+
+
 def _impact(rec: dict) -> int:
     score = _CATEGORY_IMPACT.get(str(rec.get("category") or "").lower(), 50)
     if rec.get("default_config") is True:
@@ -608,13 +682,11 @@ def _row_b(i: int, r: dict) -> str:
 # r90 = 90 − HEAD 距今天数（0–90，越大越新），用于同权重下先看新代码。
 RADAR_NOISE_CODE = "UNVERIFIED_WILD_AUTHZ"
 RADAR_MAX_PER_REPO = 5
-RADAR_KEYWORDS: tuple[tuple[str, int], ...] = (
-    ("delete", 3), ("remove", 3), ("grant", 3), ("assign", 3),
-    ("role", 3), ("perm", 3), ("admin", 3), ("password", 3),
-    ("reset", 3),
-    ("upload", 2), ("install", 2), ("import", 2), ("export", 2),
-    ("config", 1), ("save", 1), ("updatestatus", 1),
-)
+# M518：关键词/权重移到 `config/rules_policy.yaml`（high_sens_mutating_keywords）。
+from core.context import policy_loader as _policy            # noqa: E402
+
+RADAR_KEYWORDS: tuple[tuple[str, int], ...] = _policy.keyword_weights(
+    policy=_policy.load_policy(warn=False))
 # 读/判定语义的方法名不进"高敏写接口"雷达：`hasCreatePermission` 命中
 # `perm` 但它是权限**检查**，不是写接口（CordysCRM 实测），混进来会稀释雷达。
 _RADAR_READ_PREFIX_RE = re.compile(

@@ -574,7 +574,8 @@ def _header(ledger: list[dict], scout: dict, *, days: int,
             languages: list[str], evicted: list[str], summary: dict,
             blocked: int, cooldown_days: int = 0,
             cooldown_skipped: int = 0, incomplete_dedup: int = 0,
-            candidates: int = 0, version_stats: dict | None = None) -> str:
+            candidates: int = 0, version_stats: dict | None = None,
+            review: dict | None = None) -> str:
     scanned = [x for x in ledger if x["result"] == "SCANNED"]
     skipped = [x for x in ledger if x["result"] == "SKIPPED"]
     failed = [x for x in ledger if x["result"] == "FAILED"]
@@ -610,6 +611,13 @@ def _header(ledger: list[dict], scout: dict, *, days: int,
             _vline += ("（待确认项 playbook 顶部带 "
                        "[BLOCKER: unverified_version]，禁止外发）")
         lines.append(_vline)
+    # M519：异常驱动复核门标 —— 空盘日显式写"无需人工复核"，省掉过盘动作。
+    if isinstance(review, dict):
+        if review.get("needs_review"):
+            _why = "、".join(str(x) for x in (review.get("reasons") or [])) or "—"
+            lines.append(f"- 人工复核：**需要**（{_why}）")
+        else:
+            lines.append("- 人工复核：无需人工复核（A1=0 且无失败/远程雷达异常）")
     lines += [
         f"- 冷却期免克隆：{cooldown_skipped} 个"
         + (f"（--cooldown-days {cooldown_days}：距上次扫描不足 "
@@ -688,6 +696,7 @@ def run(*, languages=("java", "python", "solidity"), days: int = 14,
         runs_dir: Path | str | None = None,
         cache_root: Path | str | None = None,
         events_path: Path | str | None = None,
+        db_path: Path | str | None = None,
         scout_fn=None, sync_fn=None, dedup_fn=None,
         repos: list[str] | None = None) -> dict:
     """M286 主流程；scout_fn / sync_fn 可注入（冒烟测试不联网）。
@@ -696,6 +705,8 @@ def run(*, languages=("java", "python", "solidity"), days: int = 14,
     传临时目录，保证「即扫即焚」跑在沙箱里而不是仓库真实缓存上。
     M514：`events_path` 可注入事件流；默认 None = 不落盘（库/测试安全），
     只有 `cli.py daily-hunt` 会显式传实盘 `finding_events.jsonl`。
+    M517：`db_path` 可注入 SQLite 状态库；默认 None = 不写库（测试安全），
+    实盘由 `cli.py daily-hunt` 传 `.state/nexus.db`。
     """
     started = _now()
     state_path = Path(state_path) if state_path else DEFAULT_STATE
@@ -1009,6 +1020,13 @@ def run(*, languages=("java", "python", "solidity"), days: int = 14,
     if events_path is not None:
         daily_meta["events_emitted"] = len(emitted_events)
 
+    # M519：异常驱动复核门标。先写 daily 再算（failed/incomplete_dedup 在
+    # daily_meta 里），结果同时进 summary（JSON 机器事实源）与报告头。
+    _review = live_hunt_report.compute_needs_review(records, daily_meta)
+    summary["needs_review"] = _review["needs_review"]
+    daily_meta["needs_review"] = _review["needs_review"]
+    daily_meta["needs_review_reasons"] = list(_review["reasons"])
+
     if dry_run:
         return {"ok": True, "dry_run": True, "scout": scout, "ledger": ledger,
                 "records": records, "summary": summary, "daily": daily_meta,
@@ -1032,10 +1050,13 @@ def run(*, languages=("java", "python", "solidity"), days: int = 14,
                              cooldown_skipped=cooldown_skipped,
                              incomplete_dedup=incomplete_dedup,
                              candidates=len(items),
-                             version_stats=version_stats),
+                             version_stats=version_stats,
+                             review=_review),
         with_confidence=True, extra={"daily": daily_meta},
         summary_extra={"with_security_md": scan_meta["with_security_md"],
-                       "restricted_ai_policy": scan_meta["restricted_ai_policy"]})
+                       "restricted_ai_policy": scan_meta["restricted_ai_policy"],
+                       "needs_review": _review["needs_review"],
+                       "needs_review_reasons": list(_review["reasons"])})
     try:
         shutil.copyfile(report, _snap_report)
         shutil.copyfile(json_path, _snap_json)
@@ -1043,6 +1064,16 @@ def run(*, languages=("java", "python", "solidity"), days: int = 14,
     except OSError:
         daily_meta["run_snapshot"] = ""
     save_state(state_path, state)
+    # M517：可选双写 SQLite（默认 None = 测试/库调用不碰库；失败不阻断）。
+    if db_path is not None:
+        try:
+            from core.context import state_store as _store
+            _store.save_daily_run(
+                db_path, records, daily_meta, generated_at=finished,
+                needs_review=_review["needs_review"])
+            daily_meta["db_written"] = True
+        except Exception:                                  # noqa: BLE001
+            daily_meta["db_written"] = False
 
     return {"ok": True, "dry_run": False, "scout": scout, "ledger": ledger,
             "records": records, "summary": summary, "daily": daily_meta,

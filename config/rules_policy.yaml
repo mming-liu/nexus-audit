@@ -1,0 +1,140 @@
+# nexus-audit 策略词表（M518）
+#
+# 只放**可调策略**，不放判断逻辑。四组词表与引入前的硬编码正则逐字等价：
+#   · tool_lib_patterns / tool_lib_ide_prefixes → target_scout._TOOL_LIB_RE
+#   · high_sens_mutating_keywords → live_hunt_report.RADAR_KEYWORDS（权重即分值）
+#   · non_security_hash_context  → rule_detectors._HASH_NON_SECURITY_CONTEXT_RE
+#   · object_storage_upload_hints → wild_noise._OBJECT_STORAGE_UPLOAD_RE
+#
+# 加载器（core/context/policy_loader.py）在缺 pyyaml 时用内置轻量解析器读
+# 同一份文件；文件缺失 / 字段非法 / 正则编译失败时**逐组**回退内置默认，
+# 并在 stderr 打 warning —— 绝不因为配置坏了把离线门禁打死。
+version: 1
+
+tool_lib_patterns:
+  - driver
+  - drivers
+  - sdk
+  - plugin
+  - plugins
+  - sphinx
+  - cli
+  - desktop
+  - eval
+  - 'evaluat\w*'
+  - benchmark
+  - generator
+  - generators
+  - codegen
+  - datamodel
+  - telemetry
+  - observability
+  - logfire
+  - spring-tools
+  - citrus
+  - test-framework
+  - testing-framework
+  - testcontainers
+  - stubs
+  - djlint
+  - linter
+  - auditlog
+  - graphql
+  - huey
+  - celery
+  - defectdojo
+  - spring-boot-admin
+  - 'home[-_]?assistant'
+  - hacs
+  - custom_components
+  - esphome
+  - comfyui
+  - sd-webui
+  - stable-diffusion
+  - gradio
+  - streamlit
+  - jupyter
+  - notebook
+  - mcp-server
+  - vllm
+  - sglang
+  - tensorrt-llm
+  - 'llama\.cpp'
+  - agentkit
+  - agent-kit
+  - toolkit
+  - toolkits
+  - starter-kit
+  - starterkit
+  - dev-kit
+  - devkit
+  - autocve
+  - vuln-scanner
+  - pentest
+  - exploit-db
+  - honeypot
+  - poc
+  - pocs
+  - vulnerability-wiki
+  - vuln-wiki
+  - writeup
+  - writeups
+  - payloads
+  - nuclei-templates
+  - 'cve-\d{4}'
+
+tool_lib_ide_prefixes:
+  - ide
+  - vscode
+  - intellij
+  - eclipse
+
+# 权重即雷达分值：3 = 破坏性/权限/凭据，2 = 写入面，1 = 配置面。
+high_sens_mutating_keywords:
+  3:
+    - delete
+    - remove
+    - grant
+    - assign
+    - role
+    - perm
+    - admin
+    - password
+    - reset
+  2:
+    - upload
+    - install
+    - import
+    - export
+  1:
+    - config
+    - save
+    - updatestatus
+
+non_security_hash_context:
+  - cache
+  - etag
+  - 'W/\"'
+  - fingerprint
+  - content_hash
+  - checksum
+  - dedup
+  - saveName
+  - fileName
+  - extName
+  - tempFile
+  - MultipartFile
+  - fileKey
+  - objectKey
+  - redisKey
+  - queryCondition
+
+object_storage_upload_hints:
+  - putObject
+  - putObjectRequest
+  - cosClient
+  - cosManager
+  - ossClient
+  - s3Client
+  - minioClient
+  - uploadObject

@@ -574,28 +574,18 @@ _LANG_IN_URL_RE = re.compile(r"language:([a-zA-Z0-9_+-]+)")
 # 实扫名额 —— 这些词必须在侦察阶段就挡掉，把名额留给真业务后台。
 # 注意：IDE 系（ide-/vscode-/intellij-/eclipse-）只认带连字符的前缀，
 # 避免把描述里写 “IDE integration” 的业务仓误杀。
+# M518：词表移到 `config/rules_policy.yaml`（tool_lib_patterns /
+# tool_lib_ide_prefixes）。缺 pyyaml 时由 policy_loader 内置解析器读同一份
+# 文件；文件坏了逐组回退内置默认（与历史硬编码逐字等价）。
+from core.context import policy_loader as _policy
+
+_TOOL_POLICY = _policy.load_policy(warn=False)
 _TOOL_LIB_RE = re.compile(
-    r"(?:^|[^a-z0-9])(?:(?:driver|drivers|sdk|plugin|plugins|sphinx|cli|desktop|"
-    r"eval|evaluat\w*|benchmark|generator|generators|codegen|datamodel|"
-    r"telemetry|observability|logfire|spring-tools|citrus|test-framework|"
-    r"testing-framework|testcontainers|stubs|djlint|linter|auditlog|graphql|"
-    r"huey|celery|defectdojo|spring-boot-admin|home[-_]?assistant|"
-    r"hacs|custom_components|esphome|comfyui|sd-webui|stable-diffusion|"
-    r"gradio|streamlit|jupyter|notebook|mcp-server|"
-    # M433：纯推理引擎 fork（vLLM 等）不是业务后台，侦察阶段直接丢。
-    r"vllm|sglang|tensorrt-llm|llama\.cpp|"
-    # M420：粘连型纯 SDK/脚手架（agentkit/toolkit/devkit）没有 Web 路由，
-    # 侦察阶段直接丢，别浪费克隆与实扫名额（whatsapp-agentkit 教训）。
-    r"agentkit|agent-kit|toolkit|toolkits|starter-kit|starterkit|"
-    r"dev-kit|devkit|"
-    # M358：安全工具/漏洞库/靶场本体（AutoCVE、vuln-scanner、exploit-db、
-    # honeypot 等）不是业务系统，扫它们只会把知识库示例当漏洞报。
-    # M392：PoC/漏洞文库/靶场模板仓也不是业务系统（Vulnerability-Wiki-PoC、
-    # nuclei-templates、payloads 等），侦察阶段直接拦掉。
-    r"autocve|vuln-scanner|pentest|exploit-db|honeypot|"
-    r"poc|pocs|vulnerability-wiki|vuln-wiki|writeup|writeups|payloads|"
-    r"nuclei-templates|cve-\d{4})(?:[^a-z0-9]|$)"
-    r"|(?:ide|vscode|intellij|eclipse)-)", re.I)
+    r"(?:^|[^a-z0-9])(?:"
+    + _policy.alternation(_TOOL_POLICY["tool_lib_patterns"])
+    + r")(?:[^a-z0-9]|$)|(?:"
+    + _policy.alternation(_TOOL_POLICY["tool_lib_ide_prefixes"])
+    + r")-", re.I)
 
 # M312：名字以框架前缀开头、描述又是"库/插件/中间件/可复用包"的第三方组件，
 # 不是端到端业务后台（如 django-layout、fastapi-utils 这类）。

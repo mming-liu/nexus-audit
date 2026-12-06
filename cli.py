@@ -6093,6 +6093,75 @@ def _default_events_path() -> Path:
     return Path(DEFAULT_EVENTS)
 
 
+def _resolve_state_db(db: str | None = None) -> Path:
+    """M517：状态库路径（显式 > NEXUS_STATE_DB > .state/nexus.db）。"""
+    from core.context import state_store
+    return Path(state_store.resolve_db_path(db))
+
+
+def cmd_stats(args) -> int:
+    """M519：闭环健康看板（SQLite；库不存在时用内存 sync 现算，不落盘）。
+
+    口径：
+      · 扫描轮次 = scans 行数；
+      · A1/A2/A3 = findings.value_tier 分布；
+      · 闭环率 = closed_with_credit / submitted（提交过才有分母）；
+      · SECURITY.md 占比 = 有 SECURITY.md 的仓 / 已探测过该字段的仓。
+    """
+    from core.context import state_store
+
+    db = _resolve_state_db(args.db)
+    synced = False
+    if db.is_file() and not args.refresh:
+        conn = state_store.connect(db)
+    else:
+        conn = state_store.connect(in_memory=True)
+        state_store.sync_from_files(cases_path=args.cases,
+                                    events_path=args.events,
+                                    daily_json_path=args.daily_json,
+                                    conn=conn)
+        synced = True
+        if db.is_file() or args.refresh:
+            try:
+                file_conn = state_store.connect(db)
+                try:
+                    state_store.sync_from_files(
+                        cases_path=args.cases, events_path=args.events,
+                        daily_json_path=args.daily_json, conn=file_conn)
+                finally:
+                    file_conn.close()
+            except Exception:                                  # noqa: BLE001
+                pass
+    summary = state_store.health_summary(conn)
+    conn.close()
+    summary["db"] = str(db)
+    summary["db_exists"] = db.is_file()
+    summary["synced_in_memory"] = synced
+
+    if args.json:
+        out = Path(args.json)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(summary, ensure_ascii=False, indent=2),
+                       encoding="utf-8")
+    c = summary["cases"]
+    t = summary["tiers"]
+    tgt = summary["targets"]
+    print(f"[stats] 库：{db}"
+          + ("（不存在，本次内存现算）" if synced and not db.is_file() else ""))
+    print(f"  扫描轮次：{summary['scan_runs']}")
+    print(f"  价值分档：A1 {t['A1']} ｜ A2 {t['A2']} ｜ A3 {t['A3']}")
+    print(f"  交单：{c['total']} 单 ｜ 已提交 {c['submitted']} ｜ "
+          f"已致谢 {c['closed_with_credit']} ｜ "
+          f"闭环率 {c['closure_rate'] * 100:.1f}%")
+    print("  状态：" + ("、".join(f"{k}={v}" for k, v in
+                                  sorted(c["by_status"].items())) or "—"))
+    print("  渠道：" + ("、".join(f"{k}={v}" for k, v in
+                                  sorted(c["by_channel"].items())) or "—"))
+    print(f"  SECURITY.md：{tgt['with_security_md']}/{tgt['security_md_known']} 仓"
+          f"（{tgt['security_md_ratio'] * 100:.1f}%）")
+    return 0
+
+
 def cmd_daily_hunt(args) -> int:
     """M285-M288：每日自动巡猎（scout → 只扫新提交 → 只报新根因）。"""
     from pathlib import Path as _Path
@@ -6117,6 +6186,8 @@ def cmd_daily_hunt(args) -> int:
         min_units=args.min_units,
         # M514：每日巡猎是"实盘"入口 —— 显式落事件流（A 板新记录 / 状态变更）。
         events_path=_default_events_path(),
+        # M517：实盘入口同时双写 SQLite 状态库（失败不阻断报告与账本）。
+        db_path=_resolve_state_db(getattr(args, "db", None)),
         repos=([s.strip() for s in (args.repos or "").split(",") if s.strip()]
                or None))
     d = res["daily"]
@@ -6432,6 +6503,7 @@ def cmd_verify_finding(args) -> int:
 
     events_path = Path(args.events) if args.events else None
     evidence_dir = Path(args.evidence_dir) if args.evidence_dir else None
+    db_path = None if args.no_db else _resolve_state_db(args.db)
     if args.test_command:
         import shlex
         # posix=True 才剥引号：posix=False（Windows 默认）会把 `"C:\...\python.exe"`
@@ -6448,7 +6520,8 @@ def cmd_verify_finding(args) -> int:
             return 2
 
     verifier = TwoStateVerifier(evidence_dir=evidence_dir,
-                                events_path=events_path)
+                                events_path=events_path,
+                                db_path=db_path)
     result = verifier.verify(
         finding_key=key,
         pre_patch_dir=args.pre_dir,
@@ -6566,8 +6639,16 @@ def cmd_case_update(args) -> int:
             print("[case-update] 资产索引刷新失败", file=sys.stderr)
             return rc
 
+    # M517：可选双写 SQLite（与 cases.json 同一事实；失败不阻断台账更新）。
+    db_written = False
+    if not args.no_db:
+        from core.context import state_store
+        db_written = state_store.save_case(
+            _resolve_state_db(args.db), target)
+
     print(f"[case-update] {args.case_id}: {old_status or 'new'} → {new_status}"
-          f"（{len(changed)} 项变更）")
+          f"（{len(changed)} 项变更）"
+          + ("｜ 已双写状态库" if db_written else ""))
     if args.json:
         out = Path(args.json)
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -6760,6 +6841,8 @@ def main():
     p_daily.add_argument("--refresh-advisories", action="store_true",
                          help="强制刷新全局 GitHub Advisory 缓存（默认 24h 复用）")
     p_daily.add_argument("--dry-run", action="store_true")
+    p_daily.add_argument("--db", default=None, metavar="DB",
+                         help="M517：状态库路径（默认 .state/nexus.db）")
     p_org = sub.add_parser(
         "org-hunt",
         help="M347：组织矿脉深扫（GitHub org → 业务仓 → 大深度根因）")
@@ -6855,6 +6938,10 @@ def main():
     p_verify.add_argument("--events", default=None, metavar="JSONL",
                           help="事件流路径（默认 benchmarks/results/"
                                "finding_events.jsonl）")
+    p_verify.add_argument("--db", default=None, metavar="DB",
+                          help="M517：状态库路径（默认 .state/nexus.db）")
+    p_verify.add_argument("--no-db", dest="no_db", action="store_true",
+                          help="M517：不写状态库（沙箱/冒烟用）")
     p_verify.add_argument("--json", default=None, metavar="OUT.json",
                           help="机器可读结果")
     p_case = sub.add_parser(
@@ -6878,12 +6965,32 @@ def main():
     p_case.add_argument("--events", default=None, metavar="JSONL",
                         help="事件流路径（默认 benchmarks/results/"
                              "finding_events.jsonl）")
+    p_case.add_argument("--db", default=None, metavar="DB",
+                        help="M517：状态库路径（默认 .state/nexus.db）")
+    p_case.add_argument("--no-db", dest="no_db", action="store_true",
+                        help="M517：不写状态库（沙箱/冒烟用）")
     p_case.add_argument("--no-portfolio", dest="no_portfolio",
                         action="store_true", help="不刷新资产索引")
     p_case.add_argument("--today", default=None, metavar="YYYY-MM-DD",
                         help="覆盖 updated_at（确定性测试用）")
     p_case.add_argument("--json", default=None, metavar="OUT.json",
                         help="机器可读结果")
+    p_stats = sub.add_parser("stats", help="M519：闭环健康看板（SQLite 状态库）")
+    p_stats.add_argument("--db", default=None, metavar="DB",
+                         help="状态库路径（默认 .state/nexus.db）")
+    p_stats.add_argument("--refresh", action="store_true",
+                         help="先把 cases/events/daily JSON 同步进库再统计")
+    p_stats.add_argument("--json", default=None, metavar="OUT.json",
+                         help="机器可读结果")
+    p_stats.add_argument("--cases", default=None, metavar="JSON",
+                         help="cases.json 路径（默认 cve_submission_kit/cases.json）")
+    p_stats.add_argument("--events", default=None, metavar="JSONL",
+                         help="事件流路径（默认 benchmarks/results/"
+                              "finding_events.jsonl）")
+    p_stats.add_argument("--daily-json", dest="daily_json", default=None,
+                         metavar="JSON",
+                         help="daily_hunt.json 路径（默认 benchmarks/results/"
+                              "daily_hunt.json）")
     p_watch = sub.add_parser(
         "watch", help="M152：增量首杀监控（只报本次提交新引入的规则层 P0）")
     p_watch.add_argument("repos", nargs="+", metavar="REPO",
@@ -6937,6 +7044,8 @@ def main():
         sys.exit(cmd_verify_finding(args))
     elif args.command == "case-update":
         sys.exit(cmd_case_update(args))
+    elif args.command == "stats":
+        sys.exit(cmd_stats(args))
     else:
         cmd_pr_scan(args)
 
