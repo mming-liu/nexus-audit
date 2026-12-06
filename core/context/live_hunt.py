@@ -105,6 +105,13 @@ def _base_record(repo: Path, slug: str, rc: dict, head: dict,
     file = rc.get("file", "")
     line = int(rc.get("line") or 0)
     rel = _rel(repo, file)
+    # M515：MCP 远程暴露面只在有结论时落字段（None = 没判定过），
+    # 保持历史记录 / 非 MCP 记录的字节不变。
+    _mcp_extra: dict = {}
+    if rc.get("mcp_remote_exposed") is not None:
+        _mcp_extra["mcp_remote_exposed"] = bool(rc["mcp_remote_exposed"])
+    if str(rc.get("mcp_exposure_evidence") or ""):
+        _mcp_extra["mcp_exposure"] = str(rc["mcp_exposure_evidence"])
     return {
         "repo": slug.split("/")[-1] if "/" in slug else slug,
         "slug": slug, "category": cat, "unit": unit,
@@ -130,6 +137,7 @@ def _base_record(repo: Path, slug: str, rc: dict, head: dict,
         "triage": _triage_verdict(slug, cat, unit),
         "advisory_url": _advisory_url(slug),
         "issue_url": _issue_url(slug), "cve_form_url": CVE_FORM,
+        **_mcp_extra,
     }
 
 

@@ -15,6 +15,33 @@ verdict 路由全覆盖 / 缓存指纹算法稳定 / 35 类补丁器就位 / PoC
 > 野战口径（`benchmarks/results/wild_hunt.json`）：**50 个真实开源仓库 /
 > 15,800 个入口 / 208 个独立根因 / 126 个跨仓簇（15 个多仓共现）**。
 
+## v1.5.42 闭环接线（M513 → M516）
+
+- **M513 两个跨平台 Bug**：
+  - `_force_rmtree()` 在 POSIX 上把目录 `chmod(0o200)` 会剥掉 r/x 位，
+    `os.walk` 进不去、`rmtree` 报 EACCES，失败仓的缓存永远焚不掉 —— 目录改
+    `0o700`、文件改 `0o600`，真实 `.cache/upstream` 与失败仓都能一次清干净。
+  - `M391` 时区断言原来写死东八区的 `20:28`，UTC/西半球机器上必红；改为
+    `12:28Z → 本机时区` 动态构造，任意时区成立。
+  - `M295` 冒烟缓存根注入 `cache_root`，不再拿仓库真实 `.cache/upstream` 当试验场。
+- **M514 闭环三件套接进 CLI**：
+  - `python cli.py verify-finding --pre-dir <fix前的树> --post-dir <fix后的树>`
+    —— 双态负对照（pre 必须 FAIL / post 必须 PASS），默认只放行 `A1`，
+    `--force-tier` 才越权；落结构化证据 + `finding_events.jsonl`（actor=verifier）。
+  - `python cli.py case-update --case-id 01_metasfresh --status pending_triage`
+    —— 原子更新 `cases.json`（临时文件 + `os.replace`）、追加 `actor="human"`
+    事件、自动刷新 `docs/CASE_PORTFOLIO.md`。
+  - `daily-hunt` 汇总自动落事件：新 A 板记录与 `status` 变更追加
+    `actor="daily_hunt"`；`events_path` 可注入，冒烟默认空转（不碰实盘事件表）。
+  - `doctor [1/12]` 增加 `GITHUB_TOKEN` / `GH_TOKEN` / `NVD_API_KEY` 的
+    非阻断提示（只提示，不影响 PASS）。
+- **M515 MCP Tool 专属判据**：
+  - 本地 `stdio` / 回环启动的 MCP tool 命中 `authz` → `LOCAL_MCP_STDIO_ONLY`
+    （不再刷成 `UNVERIFIED_WILD_AUTHZ`）。
+  - 远程（`sse` / `streamable-http` / `http` 且非回环）的 MCP tool 命中
+    `cmdi`/`pathtraver`/`ssrf`/`sqli`/`arbitrary_file_delete` → S3 `impact`
+    +14、`signal` 抬到 ≥80，直接排进 `A1`（远程即破坏面，披露通道不该挡住交单）。
+
 ## v1.5.41 干净克隆双平台（M509 → M512）
 
 目标是**零真实开源仓、零工作区污染**：在 Linux / Windows 上 `git clone` 一把
@@ -343,6 +370,8 @@ nexus-audit/
 | `benchmarks/check_stability.py` | 判定稳定性复测：同一输入连问 N 次，测抖动率 |
 | `benchmarks/smoke_test_chains.py` | Tier 1 判据链路断言（零真实仓依赖，不调模型，秒级） |
 | `benchmarks/smoke_repos_suite.py` | Tier 2 真实开源仓集成断言（缺仓逐组 SKIP，pre-push 按目录存在与否调用） |
+| `tools/finding_events.py` | 交单事件流（append-only，actor=human/verifier/daily_hunt） |
+| `tools/build_case_portfolio.py` | `cases.json` → `docs/CASE_PORTFOLIO.md`（脱敏资产索引，`--check` 门禁） |
 | `benchmarks/ab_votes.py` | 采样策略一致性 A/B：两种策略各跑 2 轮，比两轮之间的翻转数 |
 | `benchmarks/offline_baseline.py` | 对照组：纯 sink 关键词匹配 |
 

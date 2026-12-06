@@ -125,9 +125,9 @@ COUNTS = {"n": 0}
 
 # Tier 1 断言数的离线基线：任何断言被悄悄跳过（缩水）都会在收尾处判红。
 # 新增/迁移断言时同步改这个数 —— 这是有意的"改基线要留痕"。
-# 2,185 = Tier 1 实际执行数（含「失败清单为空」与「未探测」两条，不含本行自检）。
-# v1.5.41 校准。
-TIER1_OFFLINE_BASELINE = 2185
+# 2,207 = Tier 1 实际执行数（含「失败清单为空」与「未探测」两条，不含本行自检）。
+# v1.5.42 校准（+22：M295 沙箱 1 + [363] 21）。
+TIER1_OFFLINE_BASELINE = 2207
 
 
 def check(label: str, got, want) -> None:
@@ -9612,7 +9612,10 @@ import inspect as _inspect295                                     # noqa: E402
 from core.context import upstream_sync as _up295                  # noqa: E402
 import shutil as _sh295                                           # noqa: E402
 _slug295 = "acme/broken-scan"
-_cache295 = _up295.CACHE_ROOT / _up295.safe_dirname(_slug295)
+_out295 = Path(_ws_mkdtemp("smoke_m295_"))
+# M513：缓存根同样注入沙箱 —— 旧实现建在真实 .cache/upstream 上，
+# 冒烟会拿仓库缓存当试验场（删不掉就留受限目录，二次运行撞 FileExistsError）。
+_cache295 = _out295 / "cache" / _up295.safe_dirname(_slug295)
 _sh295.rmtree(_cache295, ignore_errors=True)
 _cache295.mkdir(parents=True)
 (_cache295 / "README.md").write_text("x", encoding="utf-8")
@@ -9625,17 +9628,18 @@ def _boom295(*_a, **_k):
 
 _dh294.process_repo = _boom295
 try:
-    _out295 = Path(_ws_mkdtemp("smoke_m295_"))
     _res295 = _dh294.run(
         limit=1, state_path=_out295 / "s.json", report=_out295 / "R.md",
         json_path=_out295 / "R.json", packs_dir=_out295 / "packs",
-        evict_cache=True,
+        evict_cache=True, cache_root=_out295 / "cache",
         scout_fn=lambda **kw: {"ok": True, "source": "github_search",
                                "items": [{"slug": _slug295}]},
         sync_fn=lambda s: {"status": "OK", "path": str(_cache295)})
 finally:
     _dh294.process_repo = _orig295
 check("M295：失败仓也焚缓存", _cache295.is_dir(), False)
+check("M295：仓库真实 .cache/upstream 未被触碰",
+      (_up295.CACHE_ROOT / _up295.safe_dirname(_slug295)).exists(), False)
 check("M295：失败写入账本", _res295["ledger"][0]["result"], "FAILED")
 check("M295：单仓软超时参数存在",
       "repo_timeout" in _inspect295.signature(_dh294.run).parameters, True)
@@ -12134,14 +12138,21 @@ check("M388：pushed_at 晚于扫描时刻 → 保留",
           {"slug": "acme/new", "pushed_at": "2026-11-03T08:00:00Z"},
           {"acme/new": "2026-11-02 00:00:00"}), False)
 print("\n[334] M391-M393：时区归一 + PoC 过滤 + 报告可观测性")
+# M513：本地时间串改为**按本机时区动态构造**。旧实现写死 "2026-11-14 20:28:00"
+# （默认东八区），在 UTC / 西半球机器上换算出的 UTC 时刻完全不同，两条断言
+# 会随机器时区一正一反。现在把 12:28Z 换成"本机当时钟"再对照 15:00Z / 10:00Z。
+from datetime import datetime as _dt391, timezone as _tz391       # noqa: E402
+_M391_LOCAL = _dt391(2026, 11, 14, 12, 28,
+                     tzinfo=_tz391.utc).astimezone().strftime(
+                         "%Y-%m-%d %H:%M:%S")
 check("M391：本地 20:28 扫描后 15:00Z 的新 push 不算未变",
       target_scout._pushed_before(
           {"slug": "acme/tz", "pushed_at": "2026-11-14T15:00:00Z"},
-          {"acme/tz": "2026-11-14 20:28:00"}), False)
+          {"acme/tz": _M391_LOCAL}), False)
 check("M391：扫描前的 10:00Z push 仍算未变",
       target_scout._pushed_before(
           {"slug": "acme/tz", "pushed_at": "2026-11-14T10:00:00Z"},
-          {"acme/tz": "2026-11-14 20:28:00"}), True)
+          {"acme/tz": _M391_LOCAL}), True)
 check("M392：Vulnerability-Wiki-PoC 被 is_tool_lib 拦截",
       target_scout.is_tool_lib("SourByte05/Vulnerability-Wiki-PoC",
                                "vulnerability wiki poc"), True)
@@ -15540,6 +15551,234 @@ check("M503：离线模板显式 skip（不伪造复现）",
 _M503_COMPAT = _WDV362().verify_finding(None)
 check("M503：旧单态入口 → verified=False / sandbox_ran=False",
       (_M503_COMPAT.verified, _M503_COMPAT.sandbox_ran), (False, False))
+
+# ================= [363] M513–M516：v1.5.42 回归锁 =================
+print("\n[363] M513–M516：POSIX 权限 / 动态时区 / 闭环 CLI / MCP 暴露面")
+
+# ---- M513①：_force_rmtree 必须能删掉只读目录与只读文件（POSIX 语义）----
+_M513_ROOT = Path(_ws_mkdtemp("smoke_m513_rm_"))
+(_M513_ROOT / "ro_dir").mkdir()
+(_M513_ROOT / "ro_dir" / "ro_file.txt").write_text("x", encoding="utf-8")
+(_M513_ROOT / "ro_top.txt").write_text("y", encoding="utf-8")
+try:
+    os.chmod(_M513_ROOT / "ro_dir" / "ro_file.txt", 0o400)
+    os.chmod(_M513_ROOT / "ro_dir", 0o500)          # r-x：无写位
+    os.chmod(_M513_ROOT / "ro_top.txt", 0o400)
+except OSError:
+    pass                                            # Windows 只映射只读位
+check("M513：_force_rmtree 删除只读目录 + 只读文件",
+      (daily_hunt._force_rmtree(_M513_ROOT), _M513_ROOT.exists()),
+      (True, False))
+# 反向锚点：对"不是目录"的路径必须返回 False（不能永远报成功）
+_M513_FILE = Path(_ws_mkdtemp("smoke_m513_file_")) / "plain.txt"
+_M513_FILE.write_text("x", encoding="utf-8")
+check("M513：_force_rmtree 对普通文件不谎报成功",
+      (daily_hunt._force_rmtree(_M513_FILE), _M513_FILE.exists()),
+      (False, True))
+
+# ---- M513②：M391 时区断言与机器时区无关（本地串 ↔ UTC epoch 同源）----
+_M513_TS = _dt391(2026, 11, 14, 12, 28,
+                  tzinfo=_tz391.utc).timestamp()
+check("M513：本地时间串解析出的 epoch == 同一 UTC 时刻（任意时区成立）",
+      target_scout._ts_epoch(_M391_LOCAL), _M513_TS)
+check("M513：UTC 标记串与本地串指向同一时刻",
+      target_scout._ts_epoch("2026-11-14T12:28:00Z"), _M513_TS)
+
+# ---- M514①：cli.py verify-finding（临时沙箱，不写实盘证据/事件）----
+_M514 = Path(_ws_mkdtemp("smoke_m514_"))
+_M514_PRE = _M514 / "pre"
+_M514_POST = _M514 / "post"
+for _d, _impl in (
+        (_M514_PRE, "def can_delete(owner, actor):\n    return True\n"),
+        (_M514_POST, "def can_delete(owner, actor):\n    return owner == actor\n")):
+    _d.mkdir(parents=True)
+    (_d / "impl.py").write_text(_impl, encoding="utf-8")
+    (_d / "test_security.py").write_text(
+        "from impl import can_delete\n"
+        "assert not can_delete(1001, 2002), 'IDOR'\n", encoding="utf-8")
+_M514_EV = _M514 / "events.jsonl"
+_M514_EVD = _M514 / "evidence"
+_M514_JSON = _M514 / "verify.json"
+_r514 = subprocess.run(
+    [sys.executable, str(ROOT / "cli.py"), "verify-finding",
+     "--finding-key", "acme/app|authz|delete",
+     "--pre-dir", str(_M514_PRE), "--post-dir", str(_M514_POST),
+     "--test-file", "test_security.py",
+     "--test-command", f'"{sys.executable}" test_security.py',
+     "--events", str(_M514_EV), "--evidence-dir", str(_M514_EVD),
+     "--json", str(_M514_JSON)],
+    capture_output=True, text=True, encoding="utf-8", errors="replace")
+check("M514：verify-finding pre FAIL + post PASS → exit 0",
+      _r514.returncode, 0)
+_j514 = json.loads(_M514_JSON.read_text(encoding="utf-8"))
+check("M514：verify-finding 结论 verified 且证据落盘",
+      (_j514["verification_status"], _j514["verified"],
+       bool(_j514["evidence_path"]) and Path(_j514["evidence_path"]).is_file()),
+      ("verified", True, True))
+_ev514 = [json.loads(x) for x in
+          _M514_EV.read_text(encoding="utf-8").splitlines() if x.strip()]
+check("M514：verify-finding 事件 actor=verifier / to_status=verified",
+      (_ev514[-1]["actor"], _ev514[-1]["to_status"]), ("verifier", "verified"))
+_r514b = subprocess.run(
+    [sys.executable, str(ROOT / "cli.py"), "verify-finding",
+     "--finding-key", "acme/app|authz|delete", "--tier", "A2",
+     "--pre-dir", str(_M514_PRE), "--post-dir", str(_M514_POST),
+     "--test-file", "test_security.py",
+     "--events", str(_M514_EV), "--evidence-dir", str(_M514_EVD)],
+    capture_output=True, text=True, encoding="utf-8", errors="replace")
+check("M514：非 A1 档位 → exit 1 且不执行（skipped_non_a1）",
+      (_r514b.returncode, "skipped_non_a1" in (_r514b.stdout or "")),
+      (1, True))
+
+# ---- M514②：cli.py case-update（原子台账 + human 事件 + 索引刷新）----
+_M514_CASES = _M514 / "cases.json"
+_M514_CASES.write_text(json.dumps({
+    "schema_version": 1, "updated_at": "2026-12-01",
+    "cases": [{"case_id": "99_demo", "slug": "acme/app", "cwe": "CWE-639",
+               "channel": "ghsa", "external_id": "",
+               "status": "pending_review", "submitted_at": "",
+               "last_followup_at": "", "closed_with_credit": False,
+               # 沙箱夹具指向一个**已存在**的 tracked 交单包：索引生成器会
+               # 校验 kit_path 真实存在，指到不存在的文件会按设计判非法。
+               "kit_path": "cve_submission_kit/01_metasfresh.md"}],
+}, ensure_ascii=False, indent=2), encoding="utf-8")
+_M514_CASES_EV = _M514 / "case_events.jsonl"
+_M514_PORT = _M514 / "CASE_PORTFOLIO.md"
+_r514c = subprocess.run(
+    [sys.executable, str(ROOT / "cli.py"), "case-update",
+     "--case-id", "99_demo", "--status", "pending_triage",
+     "--external-id", "GHSA-AAAA-BBBB-CCCC", "--note", "smoke",
+     "--cases", str(_M514_CASES), "--portfolio", str(_M514_PORT),
+     "--events", str(_M514_CASES_EV), "--today", "2026-12-06"],
+    capture_output=True, text=True, encoding="utf-8", errors="replace")
+_c514 = json.loads(_M514_CASES.read_text(encoding="utf-8"))
+_c514_case = _c514["cases"][0]
+check("M514：case-update 台账原子更新（status/external_id/updated_at）",
+      (_r514c.returncode, _c514_case["status"],
+       _c514_case["external_id"], _c514["updated_at"]),
+      (0, "pending_triage", "GHSA-AAAA-BBBB-CCCC", "2026-12-06"))
+_ev514c = [json.loads(x) for x in
+           _M514_CASES_EV.read_text(encoding="utf-8").splitlines() if x.strip()]
+check("M514：case-update 追加 actor=human 事件",
+      (_ev514c[-1]["actor"], _ev514c[-1]["from_status"],
+       _ev514c[-1]["to_status"]),
+      ("human", "pending_review", "pending_triage"))
+check("M514：case-update 自动刷新资产索引",
+      (_M514_PORT.is_file()
+       and "99_demo" in _M514_PORT.read_text(encoding="utf-8")), True)
+_r514d = subprocess.run(
+    [sys.executable, str(ROOT / "cli.py"), "case-update",
+     "--case-id", "nope", "--status", "archived",
+     "--cases", str(_M514_CASES), "--portfolio", str(_M514_PORT),
+     "--events", str(_M514_CASES_EV), "--no-portfolio"],
+    capture_output=True, text=True, encoding="utf-8", errors="replace")
+check("M514：case-update 未知 case_id → exit 2（不写任何文件）",
+      _r514d.returncode, 2)
+
+# ---- M514③：daily_hunt 汇总自动落事件流（events_path 沙箱注入）----
+_M514_REPO = Path(_ws_mkdtemp("smoke_m514_repo_"))
+(_M514_REPO / "src").mkdir(parents=True)
+(_M514_REPO / "src" / "UserController.java").write_text(
+    "package com.acme;\n@RestController\npublic class UserController {\n"
+    "  @Autowired private JdbcTemplate jdbcTemplate;\n"
+    "  @GetMapping(\"/list\")\n  public Object list(String name) {\n"
+    "    return jdbcTemplate.queryForList(\"select * from t_user where name='\""
+    " + name + \"'\");\n  }\n}\n", encoding="utf-8")
+for _args in (["init", "-q"], ["config", "user.email", "smoke@example.com"],
+              ["config", "user.name", "smoke"], ["add", "."],
+              ["commit", "-qm", "init"]):
+    subprocess.run(["git", *_args], cwd=_M514_REPO, check=True,
+                   capture_output=True, text=True)
+_M514_HUNT_EV = _M514 / "hunt_events.jsonl"
+_M514_OUT = _M514 / "hunt"
+
+
+def _fresh363(*_a, **_k):
+    return {"status": "ZERO_RECORD_FRESH", "matched_ids": [], "sources": {},
+            "evidence_urls": [], "checked_at": "", "coverage": {}}
+
+
+def _hunt363():
+    return daily_hunt.run(
+        limit=1, state_path=_M514_OUT / "state.json",
+        report=_M514_OUT / "R.md", json_path=_M514_OUT / "R.json",
+        packs_dir=_M514_OUT / "packs", events_path=_M514_HUNT_EV,
+        scout_fn=lambda **kw: {"ok": True, "source": "github_search",
+                               "items": [{"slug": "acme/mcp-demo"}]},
+        sync_fn=lambda s: {"status": "OK", "path": str(_M514_REPO)},
+        dedup_fn=_fresh363)
+
+
+_r363a = _hunt363()
+_ev363 = [json.loads(x) for x in
+          _M514_HUNT_EV.read_text(encoding="utf-8").splitlines()
+          if x.strip()]
+check("M514：daily_hunt 自动追加 actor=daily_hunt 事件",
+      (_r363a["daily"].get("events_emitted", 0) >= 1,
+       bool(_ev363) and _ev363[-1]["actor"], 
+       bool(_ev363) and _ev363[-1]["to_status"]),
+      (True, "daily_hunt", "ZERO_RECORD_FRESH"))
+_r363b = _hunt363()
+check("M514：同 HEAD 二跑不重复刷事件（append-only 不膨胀）",
+      (_r363b["daily"].get("events_emitted"), len(_ev363)),
+      (0, len(_ev363)))
+
+# ---- M515①：本地 stdio MCP 的 authz 归 LOCAL_MCP_STDIO_ONLY ----
+_M515_STDIO = Path(_ws_mkdtemp("smoke_m515_stdio_"))
+(_M515_STDIO / "server.py").write_text(
+    "from fastmcp import FastMCP\n"
+    "mcp = FastMCP('demo')\n"
+    "@mcp.tool()\n"
+    "def query_records():\n"
+    "    return []\n"
+    "mcp.run(transport='stdio')\n", encoding="utf-8")
+_m515_local = wild_noise.classify(
+    {"category": "authz", "unit": "query_records", "file": "server.py",
+     "entry_kind": "mcp_tool"}, _M515_STDIO)
+check("M515：stdio MCP 的 authz → LOCAL_MCP_STDIO_ONLY（不刷 UNVERIFIED）",
+      (_m515_local["blocked"], _m515_local["code"]),
+      (True, wild_noise.LOCAL_MCP_STDIO_ONLY))
+_m515_exp_local = wild_noise.mcp_remote_exposed(_M515_STDIO)
+check("M515：stdio MCP 暴露面判定为本地（False + 证据）",
+      (_m515_exp_local[0], bool(_m515_exp_local[1])), (False, True))
+
+# ---- M515②：远程 0.0.0.0 SSE MCP + cmdi → 不压 B 且 S3 排进 A1 ----
+_M515_REMOTE = Path(_ws_mkdtemp("smoke_m515_remote_"))
+(_M515_REMOTE / "server.py").write_text(
+    "import os\n"
+    "from fastmcp import FastMCP\n"
+    "mcp = FastMCP('demo')\n"
+    "@mcp.tool()\n"
+    "def run_cmd(cmd: str):\n"
+    "    return os.system(cmd)\n"
+    "mcp.run(transport='sse', host='0.0.0.0', port=8080)\n", encoding="utf-8")
+_m515_exp_remote = wild_noise.mcp_remote_exposed(_M515_REMOTE)
+check("M515：0.0.0.0 SSE MCP 判定为远程暴露（True + 证据）",
+      (_m515_exp_remote[0], bool(_m515_exp_remote[1])), (True, True))
+_m515_remote_rec = {"category": "cmdi", "unit": "run_cmd",
+                    "file": "server.py", "entry_kind": "mcp_tool",
+                    "mcp_remote_exposed": True}
+_m515_remote_noise = wild_noise.classify(_m515_remote_rec, _M515_REMOTE)
+check("M515：远程 MCP cmdi 不被降噪压进 B",
+      _m515_remote_noise["blocked"], False)
+_m515_s3 = {"slug": "acme/mcp-remote", "repo": "mcp-remote",
+            "category": "cmdi", "unit": "run_cmd", "file": "server.py",
+            "entry_kind": "mcp_tool", "mcp_remote_exposed": True,
+            "status": "ZERO_RECORD_FRESH", "has_security_md": False,
+            "affected_routes": 1, "checked_at": "2026-12-06 00:00:00",
+            "matched_ids": [], "head_commit_date": "2026-12-01",
+            "head_age_days": 5.0, "stale": False,
+            "permalink": "https://github.com/acme/mcp-remote/blob/"
+                         + "a" * 40 + "/server.py#L1", "head_sha": "a" * 40}
+check("M515：远程 MCP 高危项 S3 落 A1（信号抬到 ≥80）",
+      (_lhr360.value_tier(_m515_s3),
+       _lhr360.value_assessment(_m515_s3)["signal"] >= 80),
+      ("A1", True))
+check("M515：远程 MCP 高危项 impact 高于同类基线（95 → 100）",
+      _lhr360.value_assessment(_m515_s3)["impact"],
+      min(100, _lhr360._CATEGORY_IMPACT["cmdi"] + 14))
+check("M515：同样的记录若未远程暴露则不提权（仍 A2）",
+      _lhr360.value_tier({**_m515_s3, "mcp_remote_exposed": False}), "A2")
 
 check("M148：失败清单为空", len(FAILS), 0)
 

@@ -103,6 +103,10 @@ VENDOR_ARCHIVE_EXTRACT = "VENDOR_ARCHIVE_EXTRACT"
 # M302：入口文件里根本没有 SQL 执行语句，sqli 根因一定来自切片里
 # 未被入口调用的辅助函数（跨跳污染）。宁可进 B 等人工复核，不进 A。
 NO_SQL_SINK = "NO_SQL_SINK"
+# M515：MCP Tool 入口的本地 stdio / 回环启动面。MCP 服务只被宿主进程用
+# 管道拉起（stdio）或只绑 127.0.0.1 时，没有远程攻击者能调用这个 tool ——
+# `authz` 类目在这里不是"远程未授权入口"，不该刷成 UNVERIFIED_WILD_AUTHZ。
+LOCAL_MCP_STDIO_ONLY = "LOCAL_MCP_STDIO_ONLY"
 # M305：CWE-117 日志伪造属低危，维护者与 MITRE 极少单独下发 CVE，
 # 野仓模式下不占板块 A 的交单席位。
 LOW_SEVERITY_LOG_INJECTION = "LOW_SEVERITY_LOG_INJECTION"
@@ -615,6 +619,112 @@ def looks_local_loopback(text: str) -> bool:
         r"request\s*\.\s*client\s*\.\s*host|remote_addr|getRemoteAddr|"
         r"client_address|is_loopback|\bloopback\s*\(",
         text, re.I))
+
+
+# ---------------- M515：MCP 服务的远程暴露面 ----------------
+# 只回答一个事实问题：这个仓的 MCP 服务是"被宿主用 stdio 拉起 / 只绑回环"，
+# 还是"真的开了远程 HTTP 端点"。回答不了就返回 None（不猜，按原逻辑走）。
+_MCP_TRANSPORT_RE = re.compile(
+    r"transport\s*[=:]\s*[\"']?(stdio|sse|streamable[-_]?http|http)\b", re.I)
+_MCP_CONFIG_RE = re.compile(
+    r"(?:spring\.ai\.mcp\.server\.transport|mcp[-_.]?server\.transport|"
+    r"mcp\.transport|server\.transport)\s*[=:]\s*[\"']?"
+    r"(stdio|sse|streamable[-_]?http|http)\b", re.I)
+_MCP_PY_HINT_RE = re.compile(
+    r"\b(?:FastMCP|mcp\s*\.\s*run|@mcp\s*\.\s*(?:tool|resource)|"
+    r"stdio_server|streamable_http_app|sse_app|MCP\s*\(\s*\))")
+_MCP_JAVA_HINT_RE = re.compile(
+    r"\b(?:McpServer|McpSyncServer|ToolCallbackProvider|"
+    r"MethodToolCallback|@Tool\b|spring\.ai\.mcp)")
+_MCP_PUBLIC_BIND_RE = re.compile(
+    r"host\s*[=:]\s*[\"'](?:0\.0\.0\.0|::)[\"']|"
+    r"--host[ =][\"']?(?:0\.0\.0\.0|::)\b|"
+    r"\b0\.0\.0\.0:\d+:\d+", re.I)
+_MCP_LOOPBACK_ADDR_RE = re.compile(
+    r"(?:server\.address|bind[-_]address|address)\s*[=:]\s*[\"']?"
+    r"(?:127\.0\.0\.1|localhost|::1)\b", re.I)
+_MCP_SCAN_SUFFIXES = (".py", ".java", ".kt", ".yaml", ".yml", ".properties",
+                      ".toml", ".json")
+_MCP_EXPOSURE_MEMO: dict[str, tuple[bool | None, str]] = {}
+
+
+def mcp_remote_exposed(repo_root: Path | None) -> tuple[bool | None, str]:
+    """仓内 MCP 服务是否真的有远程 HTTP 暴露（M515 三态）。
+
+    True  —— 出现 sse / streamable-http / http transport，且**没有**回环约束；
+    False —— 明确只有 stdio（`transport="stdio"` 或 `mcp.run()` 默认 stdio）
+             或远程 transport 被 `server.address=127.0.0.1` 锁在回环；
+    None  —— 没有可判定的启动证据（不猜）。
+
+    `authz` 降噪只在 False 时生效；True 会被 S3 评分用来提权（M515 ②）。
+    """
+    if repo_root is None:
+        return None, ""
+    root = Path(repo_root)
+    try:
+        key = str(root.resolve())
+    except OSError:
+        key = str(root)
+    if key in _MCP_EXPOSURE_MEMO:
+        return _MCP_EXPOSURE_MEMO[key]
+
+    remote_ev = ""
+    local_ev = ""
+    mcp_seen = False
+    scanned = 0
+    try:
+        candidates = root.rglob("*")
+        for p in candidates:
+            if not p.is_file():
+                continue
+            if (p.suffix.lower() not in _MCP_SCAN_SUFFIXES
+                    and p.name not in ("Dockerfile", "Procfile")):
+                continue
+            if any(part in _SCAN_SKIP_DIRS for part in p.parts):
+                continue
+            scanned += 1
+            if scanned > 400:
+                break
+            try:
+                text = p.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            py_hint = bool(_MCP_PY_HINT_RE.search(text))
+            java_hint = bool(_MCP_JAVA_HINT_RE.search(text))
+            if not (py_hint or java_hint or _MCP_CONFIG_RE.search(text)):
+                continue
+            mcp_seen = True
+            rel = p.relative_to(root).as_posix()
+            kinds = [m.lower() for m in _MCP_CONFIG_RE.findall(text)]
+            kinds += [m.lower() for m in _MCP_TRANSPORT_RE.findall(text)]
+            remote_kinds = {"sse", "streamable-http", "streamable_http", "http"}
+            if any(k in remote_kinds for k in kinds):
+                if _MCP_LOOPBACK_ADDR_RE.search(text):
+                    local_ev = local_ev or f"{rel} 远程 transport 但绑定回环"
+                else:
+                    remote_ev = remote_ev or f"{rel} 声明远程 transport"
+            if any(k == "stdio" for k in kinds):
+                local_ev = local_ev or f"{rel} 使用 stdio transport"
+            if (py_hint and _MCP_PUBLIC_BIND_RE.search(text)
+                    and re.search(r"mcp\s*\.\s*run|sse_app|streamable_http_app",
+                                  text)):
+                remote_ev = remote_ev or f"{rel} MCP 服务绑定 0.0.0.0"
+            if remote_ev:
+                break
+    except OSError:
+        pass
+
+    if remote_ev:
+        res: tuple[bool | None, str] = (True, remote_ev)
+    elif local_ev:
+        res = (False, local_ev)
+    elif mcp_seen:
+        # 只有 MCP 服务定义、没有任何启动面证据 —— 不猜。
+        res = (None, "")
+    else:
+        res = (None, "")
+    _MCP_EXPOSURE_MEMO[key] = res
+    return res
 
 
 # M359：同仓级 loopback 继承。主服务入口（server.py 里
@@ -1405,6 +1515,24 @@ def classify(record: dict, repo_root: Path | None = None) -> dict:
                  r"integration-tests?)(?:/|$)", file):
         return {"blocked": True, "code": TEST_FIXTURE_ONLY,
                 "reason": "测试夹具/集成测试后端代码，不是生产入口"}
+
+    # M515：MCP Tool 的本地启动面。stdio / 回环启动意味着"只有宿主进程能
+    # 调用这个 tool"，authz 不是远程未授权入口 —— 归 LOCAL_MCP_STDIO_ONLY，
+    # 不再落到 UNVERIFIED_WILD_AUTHZ（那是"野仓裸 authz，待人工"的另一回事）。
+    if (str(record.get("entry_kind") or "") == "mcp_tool"
+            and str(record.get("category") or "") == "authz"):
+        exposed = record.get("mcp_remote_exposed")
+        evidence = str(record.get("mcp_exposure_evidence") or "")
+        if exposed is None and repo_root is not None:
+            exposed, evidence = mcp_remote_exposed(repo_root)
+            record["mcp_remote_exposed"] = exposed
+            if evidence:
+                record["mcp_exposure_evidence"] = evidence
+        if exposed is False:
+            return {"blocked": True, "code": LOCAL_MCP_STDIO_ONLY,
+                    "reason": (f"MCP 服务仅以 stdio/回环方式启动"
+                               f"（{evidence or '未发现远程 transport'}），"
+                               f"无远程 HTTP 暴露，authz 不是远程未授权入口")}
 
     # M469：开发叠加 compose 的示例凭据压 B（akb 的
     # `docker-compose.keycloak.yaml` → `# OPTIONAL local Keycloak overlay`）。

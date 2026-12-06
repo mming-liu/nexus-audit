@@ -5499,6 +5499,19 @@ def cmd_doctor(args) -> int:
             print(f"  [{label}] {name}: {type(e).__name__}: {e}")
             if "(可选" not in name:
                 ok = False
+    # M514：令牌是**可选加速项**，不是就绪条件 —— 只提示、不影响 doctor 判定。
+    # 没配 GITHUB_TOKEN 时侦察/查重会走匿名配额（60 次/小时，容易 403）；
+    # 没配 NVD_API_KEY 时 NVD 查询限速更严（熔断会记 UNKNOWN 而不是 FRESH）。
+    _token_hints = (
+        ("GITHUB_TOKEN", "GitHub API 匿名 60 次/小时，配额易被 403 打断"),
+        ("GH_TOKEN", "同 GITHUB_TOKEN（gh CLI 惯用名）"),
+        ("NVD_API_KEY", "NVD 限速更严，查重熔断会把结果记 UNKNOWN"),
+    )
+    for _env_name, _why in _token_hints:
+        if str(os.environ.get(_env_name) or "").strip():
+            print(f"  [OK] {_env_name} 已配置")
+        else:
+            print(f"  [提示(可选)] {_env_name} 未配置：{_why}")
 
     print("== [2/12] 规则注册表完整性（verdict 路由 × 类目全覆盖）==")
     from core.agents import rule_detectors
@@ -6074,6 +6087,12 @@ def cmd_live_hunt(args) -> int:
     return 0
 
 
+def _default_events_path() -> Path:
+    """M514：实盘事件流路径（单一事实源在 tools/finding_events.py）。"""
+    from tools.finding_events import DEFAULT_EVENTS
+    return Path(DEFAULT_EVENTS)
+
+
 def cmd_daily_hunt(args) -> int:
     """M285-M288：每日自动巡猎（scout → 只扫新提交 → 只报新根因）。"""
     from pathlib import Path as _Path
@@ -6096,6 +6115,8 @@ def cmd_daily_hunt(args) -> int:
         max_head_age_days=args.max_head_age_days,
         repo_timeout=args.repo_timeout, cooldown_days=args.cooldown_days,
         min_units=args.min_units,
+        # M514：每日巡猎是"实盘"入口 —— 显式落事件流（A 板新记录 / 状态变更）。
+        events_path=_default_events_path(),
         repos=([s.strip() for s in (args.repos or "").split(",") if s.strip()]
                or None))
     d = res["daily"]
@@ -6376,6 +6397,189 @@ nexus-audit:
     return 0
 
 
+def cmd_verify_finding(args) -> int:
+    """M514：把双态负对照验证器接进 CLI（A1 门控 + 证据 + 事件流）。
+
+    `TwoStateVerifier` 的结论只有一档可信：pre_patch 必须 FAIL、post_patch
+    必须 PASS（`verified`）。其余状态一律不是实证 —— 非 A1 直接
+    `skipped_non_a1`，缺 post 树 `unverified_single_state`，假桩同样单态。
+
+    退出码：0 = verified；1 = 未通过（含门控跳过）；2 = 用法/环境错误。
+    """
+    from core.sandbox.web_docker_verifier import (
+        DEFAULT_TEST_FILE, TwoStateVerifier, finding_key_for,
+    )
+
+    record: dict = {}
+    if args.record:
+        try:
+            record = json.loads(Path(args.record).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            print(f"[verify-finding] 读不到 --record: {e}", file=sys.stderr)
+            return 2
+        if not isinstance(record, dict):
+            print("[verify-finding] --record 必须是 JSON 对象", file=sys.stderr)
+            return 2
+    if args.status:
+        record["status"] = args.status
+
+    key = (str(getattr(args, "finding_key", "") or "").strip()
+           or finding_key_for(record))
+    if not key:
+        print("[verify-finding] 缺 --finding-key（且 --record 里推不出来）",
+              file=sys.stderr)
+        return 2
+
+    events_path = Path(args.events) if args.events else None
+    evidence_dir = Path(args.evidence_dir) if args.evidence_dir else None
+    if args.test_command:
+        import shlex
+        # posix=True 才剥引号：posix=False（Windows 默认）会把 `"C:\...\python.exe"`
+        # 的引号原样留在 token 里，execve 找不到可执行文件 → env_error。
+        cmd = shlex.split(args.test_command, posix=True)
+    else:
+        cmd = None
+    patch_diff = ""
+    if args.patch:
+        try:
+            patch_diff = Path(args.patch).read_text(encoding="utf-8")
+        except OSError as e:
+            print(f"[verify-finding] 读不到 --patch: {e}", file=sys.stderr)
+            return 2
+
+    verifier = TwoStateVerifier(evidence_dir=evidence_dir,
+                                events_path=events_path)
+    result = verifier.verify(
+        finding_key=key,
+        pre_patch_dir=args.pre_dir,
+        post_patch_dir=args.post_dir,
+        test_file=args.test_file or DEFAULT_TEST_FILE,
+        test_command=cmd,
+        value_tier=args.tier,
+        record=record,
+        force_tier=bool(args.force_tier),
+        patch_diff=patch_diff,
+    )
+    payload = {
+        "finding_key": result.finding_key,
+        "value_tier": result.value_tier,
+        "verification_status": result.verification_status,
+        "verified": bool(result.verified),
+        "pre_patch": result.pre_patch,
+        "post_patch": result.post_patch,
+        "pre_patch_exit_code": result.pre_patch_exit_code,
+        "post_patch_exit_code": result.post_patch_exit_code,
+        "stub_detected": bool(result.stub_detected),
+        "patch_diff_sha256": result.patch_diff_sha256,
+        "evidence_path": str(result.evidence_path or ""),
+        "reason": result.reason,
+        "duration_ms": result.duration_ms,
+    }
+    if args.json:
+        out = Path(args.json)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
+                       encoding="utf-8")
+    print(f"[verify-finding] {key} → {result.verification_status}"
+          f"（verified={bool(result.verified)} / tier={result.value_tier}）")
+    print(f"  pre_patch={result.pre_patch}·{result.pre_patch_exit_code} "
+          f"post_patch={result.post_patch}·{result.post_patch_exit_code}"
+          f" reason={result.reason or '—'}")
+    if payload["evidence_path"]:
+        print(f"  证据：{payload['evidence_path']}")
+    return 0 if result.verified else 1
+
+
+def cmd_case_update(args) -> int:
+    """M514：人工更新交单台账（cases.json）+ 事件流 + 资产索引原子刷新。
+
+    一次动作三处同步，避免"JSON 改了、索引没刷新、事件没记"的三方漂移：
+      ① `cve_submission_kit/cases.json`（临时文件 + os.replace 原子写）；
+      ② `finding_events.jsonl` 追加 `actor="human"`；
+      ③ `docs/CASE_PORTFOLIO.md` 重新生成（`--no-portfolio` 可跳过）。
+    """
+    from tools import finding_events
+
+    cases_path = Path(args.cases) if args.cases else (
+        ROOT / "cve_submission_kit" / "cases.json")
+    portfolio_path = Path(args.portfolio) if args.portfolio else (
+        ROOT / "docs" / "CASE_PORTFOLIO.md")
+    events_path = Path(args.events) if args.events else None
+    try:
+        data = json.loads(cases_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        print(f"[case-update] 读不到 {cases_path}: {e}", file=sys.stderr)
+        return 2
+    cases = data.get("cases") if isinstance(data, dict) else None
+    if not isinstance(cases, list):
+        print("[case-update] cases.json 缺少 cases 数组", file=sys.stderr)
+        return 2
+    target = next((c for c in cases
+                   if isinstance(c, dict)
+                   and str(c.get("case_id") or "") == args.case_id), None)
+    if target is None:
+        print(f"[case-update] 找不到 case_id={args.case_id!r}", file=sys.stderr)
+        return 2
+
+    old_status = str(target.get("status") or "")
+    changed: list[str] = []
+    if args.status:
+        if args.status != old_status:
+            target["status"] = args.status
+            changed.append(f"status {old_status}→{args.status}")
+        else:
+            target["status"] = args.status
+    if args.external_id is not None:
+        target["external_id"] = str(args.external_id)
+        changed.append("external_id")
+    if args.credit:
+        target["closed_with_credit"] = True
+        changed.append("closed_with_credit=true")
+    if args.followup:
+        target["last_followup_at"] = args.followup
+        changed.append("last_followup_at")
+    new_status = str(target.get("status") or old_status or "pending_review")
+    data["updated_at"] = str(args.today or time.strftime("%Y-%m-%d"))
+
+    tmp = cases_path.with_name(cases_path.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+                   encoding="utf-8")
+    os.replace(tmp, cases_path)
+
+    note = str(args.note or "")
+    if changed:
+        note = (note + "；" if note else "") + "变更：" + "，".join(changed)
+    try:
+        finding_events.append_event(
+            f"case:{args.case_id}", old_status or "new", new_status,
+            actor="human", note=note, path=events_path)
+    except (ValueError, OSError) as e:
+        print(f"[case-update] 事件写入失败（台账已更新）: {e}",
+              file=sys.stderr)
+        return 1
+
+    if not args.no_portfolio:
+        from tools import build_case_portfolio
+        rc = build_case_portfolio.main([
+            "--cases", str(cases_path), "--out", str(portfolio_path)])
+        if rc != 0:
+            print("[case-update] 资产索引刷新失败", file=sys.stderr)
+            return rc
+
+    print(f"[case-update] {args.case_id}: {old_status or 'new'} → {new_status}"
+          f"（{len(changed)} 项变更）")
+    if args.json:
+        out = Path(args.json)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps({"case_id": args.case_id,
+                                   "from_status": old_status,
+                                   "to_status": new_status,
+                                   "changed": changed},
+                                  ensure_ascii=False, indent=2),
+                       encoding="utf-8")
+    return 0
+
+
 def main():
     from core.text_utils import ensure_utf8_stdio
     ensure_utf8_stdio()
@@ -6618,6 +6822,68 @@ def main():
     p_ci.add_argument("--target", choices=["github", "gitlab", "watchtower"],
                       default=None, help="只生成一个目标（默认全部）")
     p_ci.add_argument("--out", default=".", help="输出根目录（默认仓库根）")
+    p_verify = sub.add_parser(
+        "verify-finding",
+        help="M514：双态负对照验证（pre 必须 FAIL / post 必须 PASS，"
+             "只对 A1 执行）")
+    p_verify.add_argument("--finding-key", default=None, metavar="KEY",
+                          help="<owner/repo>|<category>|<unit>"
+                               "（缺省时由 --record 推导）")
+    p_verify.add_argument("--pre-dir", required=True, metavar="DIR",
+                          help="补丁前工作目录（必须能复现失败）")
+    p_verify.add_argument("--post-dir", default=None, metavar="DIR",
+                          help="补丁后工作目录（缺省 → unverified_single_state）")
+    p_verify.add_argument("--test-file", default=None, metavar="FILE",
+                          help="两态共用的测试文件名（默认 test_security.py）")
+    p_verify.add_argument("--tier", default="A1",
+                          choices=["A1", "A2", "A3"],
+                          help="价值档位门控（默认只放行 A1）")
+    p_verify.add_argument("--force-tier", dest="force_tier",
+                          action="store_true",
+                          help="跳过 A1/板块门控（仅人工排障用）")
+    p_verify.add_argument("--record", default=None, metavar="JSON",
+                          help="finding 记录 JSON（用于推导 key / 板块 / 档位）")
+    p_verify.add_argument("--status", default=None,
+                          help="覆盖记录 status（决定 A/B 板门控）")
+    p_verify.add_argument("--test-command", default=None, metavar="CMD",
+                          help="两态各执行一次的命令（默认 pytest）")
+    p_verify.add_argument("--patch", default=None, metavar="FILE",
+                          help="补丁 diff 文件（落 patch_diff_sha256）")
+    p_verify.add_argument("--evidence-dir", default=None, metavar="DIR",
+                          help="证据落盘目录（默认 benchmarks/results/"
+                               "verification_evidence）")
+    p_verify.add_argument("--events", default=None, metavar="JSONL",
+                          help="事件流路径（默认 benchmarks/results/"
+                               "finding_events.jsonl）")
+    p_verify.add_argument("--json", default=None, metavar="OUT.json",
+                          help="机器可读结果")
+    p_case = sub.add_parser(
+        "case-update", help="M514：人工更新交单台账 + 事件流 + 资产索引")
+    p_case.add_argument("--case-id", required=True, metavar="ID",
+                        help="cases.json 里的 case_id")
+    p_case.add_argument("--status", default=None,
+                        choices=["pending_review", "pending_triage", "archived"],
+                        help="生命周期阶段")
+    p_case.add_argument("--external-id", dest="external_id", default=None,
+                        help="CAN / GHSA / Issue 号（archived_only 传空串）")
+    p_case.add_argument("--credit", action="store_true",
+                        help="标记已关闭且获得公开致谢")
+    p_case.add_argument("--note", default=None, help="事件备注（不外发）")
+    p_case.add_argument("--followup", default=None, metavar="YYYY-MM-DD",
+                        help="最近一次跟进日期")
+    p_case.add_argument("--cases", default=None, metavar="JSON",
+                        help="cases.json 路径（默认 cve_submission_kit/cases.json）")
+    p_case.add_argument("--portfolio", default=None, metavar="MD",
+                        help="资产索引输出（默认 docs/CASE_PORTFOLIO.md）")
+    p_case.add_argument("--events", default=None, metavar="JSONL",
+                        help="事件流路径（默认 benchmarks/results/"
+                             "finding_events.jsonl）")
+    p_case.add_argument("--no-portfolio", dest="no_portfolio",
+                        action="store_true", help="不刷新资产索引")
+    p_case.add_argument("--today", default=None, metavar="YYYY-MM-DD",
+                        help="覆盖 updated_at（确定性测试用）")
+    p_case.add_argument("--json", default=None, metavar="OUT.json",
+                        help="机器可读结果")
     p_watch = sub.add_parser(
         "watch", help="M152：增量首杀监控（只报本次提交新引入的规则层 P0）")
     p_watch.add_argument("repos", nargs="+", metavar="REPO",
@@ -6667,6 +6933,10 @@ def main():
         sys.exit(cmd_client_audit(args))
     elif args.command == "export-packs":
         sys.exit(cmd_export_packs(args))
+    elif args.command == "verify-finding":
+        sys.exit(cmd_verify_finding(args))
+    elif args.command == "case-update":
+        sys.exit(cmd_case_update(args))
     else:
         cmd_pr_scan(args)
 

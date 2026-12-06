@@ -200,6 +200,8 @@ def _root_view(rc: dict, repo: Path) -> dict:
         "unit": str(rc.get("unit_name") or rc.get("representative") or ""),
         "file": live_hunt._rel(repo, str(rc.get("file") or "")),
         "routes": list(rc.get("routes") or []),
+        # M515：入口类型（http / mcp_tool）—— 降噪层要按它区分 MCP tool。
+        "entry_kind": str(rc.get("entry_kind") or ""),
     }
 
 
@@ -323,6 +325,14 @@ def process_repo(slug: str, repo: Path, entry: dict | None = None, *,
         view = _root_view(rc, repo)
         if root_key(view) in exported:
             continue                     # 已导出过：不查重、不占名额
+        # M515：MCP tool 的远程暴露面（仓级，memo 化）。结论挂到 rc 上，
+        # 由 _base_record 带进最终记录，供 S3 评分提权 / 降噪共用同一事实。
+        if view["entry_kind"] == "mcp_tool":
+            _mcp_exposed, _mcp_ev = wild_noise.mcp_remote_exposed(repo)
+            view["mcp_remote_exposed"] = _mcp_exposed
+            rc["mcp_remote_exposed"] = _mcp_exposed
+            if _mcp_ev:
+                rc["mcp_exposure_evidence"] = _mcp_ev
         noise = wild_noise.classify(view, repo)
         if noise.get("blocked"):
             blocked_roots.append((rc, noise))
@@ -414,16 +424,26 @@ def _force_rmtree(path: Path) -> bool:
     M401：整段包 try/except —— 宿主环境的 safe-delete 钩子会按文件数阈值
     抛异常（`count=9580, threshold=50`），不能让它穿透到 `run()` 的收尾
     阶段；删不掉就返回 False，由调用方记入 `evict_skipped`。
+    M513：POSIX 上 `chmod(S_IWRITE)` = `0o200` 会**剥掉目录的 r/x 位**。
+    目录一旦失去 x 位，`os.walk` 立刻无法进入、`rmtree` 报 EACCES，留下
+    删不掉的死锁残留（Linux 实测：失败仓的缓存永远焚不掉）。目录用
+    `S_IRWXU`（0o700，保留 rwx），普通文件用 `S_IRUSR|S_IWUSR`（0o600）。
     """
     try:
         for base, dirs, files in os.walk(path):
-            for name in dirs + files:
+            for name in dirs:
                 try:
-                    os.chmod(os.path.join(base, name), stat.S_IWRITE)
+                    os.chmod(os.path.join(base, name), stat.S_IRWXU)
+                except OSError:
+                    pass
+            for name in files:
+                try:
+                    os.chmod(os.path.join(base, name),
+                             stat.S_IRUSR | stat.S_IWUSR)
                 except OSError:
                     pass
         try:
-            os.chmod(path, stat.S_IWRITE)
+            os.chmod(path, stat.S_IRWXU)
         except OSError:
             pass
         shutil.rmtree(path, ignore_errors=True)
@@ -491,6 +511,63 @@ def _counts(records: list[dict]) -> dict:
     a = sum(1 for r in records if live_hunt_report._board(r) == "A")
     return {"total": len(records), "board_a": a,
             "board_b": len(records) - a}
+
+
+def _emit_finding_events(records: list[dict], *,
+                         events_path: Path | str | None = None,
+                         dry_run: bool = False) -> list[str]:
+    """M514：把「新的 A 板记录 / 状态变更」自动落进 `finding_events.jsonl`。
+
+    口径刻意保守，避免把事件表刷成流水账：
+      · 首次出现的条目不落 B 板（否则每轮几百条 UNKNOWN 直接淹掉历史）；
+      · 已出现过的条目只在 **to_status 真的变化**时追加一行；
+      · 事件表是 append-only，不覆盖、不重写（tools/finding_events.py 的纪律）。
+
+    `events_path=None` 时**不落盘**：run() 被冒烟/库调用时默认走空转，
+    真正的每日巡猎由 `cli.py daily-hunt` 显式传入实盘路径。
+    """
+    if events_path is None or dry_run:
+        return []
+    try:
+        from tools import finding_events
+    except Exception:                                        # noqa: BLE001
+        return []
+    try:
+        existing = {str(e.get("finding_key") or ""):
+                    str(e.get("to_status") or "")
+                    for e in finding_events.read_events(events_path)}
+    except OSError:
+        existing = {}
+    emitted: list[str] = []
+    for rec in records or []:
+        if not isinstance(rec, dict):
+            continue
+        key = "|".join(x for x in (
+            str(rec.get("slug") or rec.get("repo") or ""),
+            str(rec.get("category") or ""),
+            str(rec.get("unit") or "")) if x)
+        status = str(rec.get("status") or "")
+        if not key or not status:
+            continue
+        prev = existing.get(key, "")
+        if prev:
+            if prev == status:
+                continue
+            src = prev
+        else:
+            if str(live_hunt_report._board(rec) or "") != "A":
+                continue
+            src = "new"
+        try:
+            finding_events.append_event(
+                key, src, status, actor="daily_hunt",
+                note=f"每日巡猎汇总：{rec.get('repo') or rec.get('slug') or ''}",
+                path=events_path)
+        except (ValueError, OSError):
+            continue
+        existing[key] = status
+        emitted.append(key)
+    return emitted
 
 
 def _header(ledger: list[dict], scout: dict, *, days: int,
@@ -610,12 +687,15 @@ def run(*, languages=("java", "python", "solidity"), days: int = 14,
         recent_boost: bool = True,
         runs_dir: Path | str | None = None,
         cache_root: Path | str | None = None,
+        events_path: Path | str | None = None,
         scout_fn=None, sync_fn=None, dedup_fn=None,
         repos: list[str] | None = None) -> dict:
     """M286 主流程；scout_fn / sync_fn 可注入（冒烟测试不联网）。
 
     M509：`cache_root` 可注入缓存根。默认仍是 `.cache/upstream`；冒烟测试
     传临时目录，保证「即扫即焚」跑在沙箱里而不是仓库真实缓存上。
+    M514：`events_path` 可注入事件流；默认 None = 不落盘（库/测试安全），
+    只有 `cli.py daily-hunt` 会显式传实盘 `finding_events.jsonl`。
     """
     started = _now()
     state_path = Path(state_path) if state_path else DEFAULT_STATE
@@ -879,6 +959,9 @@ def run(*, languages=("java", "python", "solidity"), days: int = 14,
     # 产出 version_verified；不改 status / by_status，不联网。
     version_stats = live_hunt_report.backfill_version_evidence(records)
     summary = _counts(records)
+    # M514：A 板新记录 / 状态变更 → 追加 actor="daily_hunt" 事件（默认空转）。
+    emitted_events = _emit_finding_events(records, events_path=events_path,
+                                          dry_run=dry_run)
     daily_meta = {
         "started_at": started, "generated_at": finished,
         "languages": lang_list, "days": days,
@@ -923,6 +1006,8 @@ def run(*, languages=("java", "python", "solidity"), days: int = 14,
         "seed_backfilled": int(scout.get("seed_backfilled") or 0),
         "state_path": str(state_path),
     }
+    if events_path is not None:
+        daily_meta["events_emitted"] = len(emitted_events)
 
     if dry_run:
         return {"ok": True, "dry_run": True, "scout": scout, "ledger": ledger,

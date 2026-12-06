@@ -5,12 +5,12 @@
 一行 JSON，保留历史、不覆盖，后续才能算闭环率、误报率、单 case 人时。
 
 字段固定（缺一不可）：
-    ts            ISO-8601 时间（写库时刻，可显式传入做历史回填）
-    finding_key   `<owner/repo>|<category>|<unit>`（与 live-hunt 记录同构）
-    from_status   流转前状态；新建用 "new"
-    to_status     流转后状态
-    actor         human | agent | backfill | system
-    note          自由文本（不外发；不写攻击载荷/凭据）
+     ts            ISO-8601 时间（写库时刻，可显式传入做历史回填）
+     finding_key   `<owner/repo>|<category>|<unit>`（与 live-hunt 记录同构）
+     from_status   流转前状态；新建用 "new"
+     to_status     流转后状态
+     actor         human | agent | backfill | system | verifier | daily_hunt
+     note          自由文本（不外发；不写攻击载荷/凭据）
 
 纪律：
   · 只追加（"a" 模式），**不覆盖、不重写、不删除**；
@@ -26,7 +26,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_EVENTS = ROOT / "benchmarks" / "results" / "finding_events.jsonl"
 FIELDS = ("ts", "finding_key", "from_status", "to_status", "actor", "note")
-ACTORS = ("human", "agent", "backfill", "verifier", "system")
+ACTORS = ("human", "agent", "backfill", "verifier", "system", "daily_hunt")
 
 
 def _now_iso() -> str:

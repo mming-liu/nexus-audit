@@ -405,6 +405,11 @@ A1_CATEGORIES = frozenset({
 A3_CATEGORIES = frozenset({
     "hash", "hardcoded_secret", "weakrand", "securecookie", "cors", "csrf",
 })
+# M515：远程暴露的 MCP tool 上，这几个类目直接等于"远程可调用的破坏面"。
+# 本地 stdio 的同类命中不在此列（由 wild_noise.LOCAL_MCP_STDIO_ONLY 压 B）。
+MCP_REMOTE_HIGH_RISK = frozenset({
+    "cmdi", "pathtraver", "ssrf", "sqli", "arbitrary_file_delete",
+})
 _CATEGORY_IMPACT = {
     "cmdi": 95, "deserial": 95, "ssti": 95, "jndi_injection": 95, "spel": 95,
     "unrestricted_upload": 92, "arbitrary_file_delete": 92,
@@ -421,12 +426,40 @@ def _clamp(value: float) -> int:
     return int(max(0, min(100, round(value))))
 
 
+def _is_mcp_remote(rec: dict) -> bool:
+    """M515：远程暴露的 MCP tool 入口（`mcp_remote_exposed is True`）。"""
+    return (str(rec.get("entry_kind") or "") == "mcp_tool"
+            and rec.get("mcp_remote_exposed") is True)
+
+
+def mcp_remote_escalation(rec: dict) -> bool:
+    """M515：远程 MCP + 高危类目（或无鉴权破坏性操作）→ S3 提权。
+
+    口径刻意窄：只有**远程**（非 stdio / 非回环）且类目本身是破坏面才提权。
+    本地 MCP 的同类命中在降噪层已被压 B，不会走到这里。
+    """
+    if not _is_mcp_remote(rec):
+        return False
+    cat = str(rec.get("category") or "").lower()
+    if cat in MCP_REMOTE_HIGH_RISK:
+        return True
+    return (rec.get("requires_auth") is False
+            and (cat in A1_CATEGORIES
+                 or cat in ("unrestricted_upload", "arbitrary_file_delete")))
+
+
 def _impact(rec: dict) -> int:
     score = _CATEGORY_IMPACT.get(str(rec.get("category") or "").lower(), 50)
     if rec.get("default_config") is True:
         score += 6
     if rec.get("requires_config") is True:
         score -= 15
+    # M515：远程 MCP tool 是"网络可达 + 工具即能力"，影响面比同类的
+    # 本地/HTTP 未知入口更实；高危类目再叠一档，确保排进 A1。
+    if _is_mcp_remote(rec):
+        score += 8
+    if mcp_remote_escalation(rec):
+        score += 6
     return _clamp(score)
 
 
@@ -453,17 +486,20 @@ def _signal(rec: dict) -> int:
 
     M501：`has_published_ghsa` 与 `has_security_md` 都视为"有闭环通道"；
     显式 False 才是"确无通道"，缺字段表示本轮没查过 → 中性 50。
+    M515：远程 MCP 高危提权项的信号下限抬到 80 —— 这类命中"有没有披露
+    通道"不该决定是否排进 A1（远程可调用的破坏面本身就值得先交单）。
     """
     sec = rec.get("has_security_md")
     ghsa = rec.get("has_published_ghsa")
     priv = rec.get("private_advisory")
+    base = 50
     if sec is True or ghsa is True or priv is True:
-        if (sec is True and ghsa is True):
-            return 100
-        return 92
-    if sec is False or ghsa is False or priv is False:
-        return 30
-    return 50
+        base = 100 if (sec is True and ghsa is True) else 92
+    elif sec is False or ghsa is False or priv is False:
+        base = 30
+    if mcp_remote_escalation(rec):
+        return max(base, 80)
+    return base
 
 
 def _evidence_cost(rec: dict) -> int:
@@ -518,6 +554,10 @@ def _tier(rec: dict, signal: int | None = None) -> str:
     sig = _signal(rec) if signal is None else signal
     high_value = cat in A1_CATEGORIES or (
         cat == "authz" and str(rec.get("confidence") or "").upper() == "HIGH")
+    # M515：远程 MCP 高危项按"高危类目"处理，且信号已在 _signal 抬到 ≥80。
+    if mcp_remote_escalation(rec):
+        high_value = True
+        sig = max(sig, 80)
     tier = "A1" if (high_value and sig >= 80) else "A2"
     # M501：项目明确限制 AI 报告 → 只降一档，不剔除（人工可按 Playbook 提示复核）。
     if str(rec.get("ai_policy") or "").strip().lower() == "restricted":
