@@ -383,6 +383,8 @@ def process_repo(slug: str, repo: Path, entry: dict | None = None, *,
     fresh_keys: list[str] = []
     new: list[dict] = []
     incomplete = 0
+    # M529：只留前 20 条明细（报告正文最多列 5 条），不把整轮根因都攒在内存里。
+    incomplete_items: list[dict] = []
     for rec in recs:
         if rec.get("noise_code"):
             new.append(rec)              # 本地已判 B，无需再查重
@@ -394,6 +396,13 @@ def process_repo(slug: str, repo: Path, entry: dict | None = None, *,
             # 由 run() 在报告头部汇总，避免 B 板被 500 行"不可判"淹没。
             if is_incomplete_dedup(rec):
                 incomplete += 1
+                if len(incomplete_items) < 20:
+                    incomplete_items.append({
+                        "slug": str(slug or ""),
+                        "category": str(rec.get("category") or ""),
+                        "unit": str(rec.get("unit_name")
+                                    or rec.get("representative") or ""),
+                    })
             continue
         key = root_key(rec)
         fresh_keys.append(key)
@@ -415,6 +424,7 @@ def process_repo(slug: str, repo: Path, entry: dict | None = None, *,
             "head_sha": head_sha, "raw_roots": len(roots),
             "recent_files": len(recent),
             "incomplete_dedup": incomplete,
+            "incomplete_items": incomplete_items,
             "total_units": int(scan.get("total_units") or 0)}
 
 
@@ -575,7 +585,8 @@ def _header(ledger: list[dict], scout: dict, *, days: int,
             blocked: int, cooldown_days: int = 0,
             cooldown_skipped: int = 0, incomplete_dedup: int = 0,
             candidates: int = 0, version_stats: dict | None = None,
-            review: dict | None = None) -> str:
+            review: dict | None = None,
+            incomplete_items: list[dict] | None = None) -> str:
     scanned = [x for x in ledger if x["result"] == "SCANNED"]
     skipped = [x for x in ledger if x["result"] == "SKIPPED"]
     failed = [x for x in ledger if x["result"] == "FAILED"]
@@ -603,6 +614,11 @@ def _header(ledger: list[dict], scout: dict, *, days: int,
         f"- 证据不足未列：{incomplete_dedup} 条"
         f"（NVD 熔断 / 全网 Issue 限流，未宣称 FRESH，需人工复核）",
     ]
+    # M529：数字之外补明细 —— 页眉的 "查重不完整=N" 必须能在正文对上号。
+    _dedup_detail = live_hunt_report.format_incomplete_dedup(incomplete_items)
+    if incomplete_dedup > 0 and _dedup_detail:
+        lines.append("- 查重不完整明细（前 5 条）：")
+        lines.extend(_dedup_detail)
     # M495：A 板版本门禁的头部披露（只读回填的结果；不改 A/B 计数）。
     if version_stats and version_stats.get("checked"):
         _vline = (f"- 版本核验（A 板）：已确认 {version_stats.get('verified', 0)} / "
@@ -771,6 +787,7 @@ def run(*, languages=("java", "python", "solidity"), days: int = 14,
     evict_skipped: list[str] = []
     blocked = 0
     incomplete_dedup = 0
+    incomplete_items: list[dict] = []
     scanned_slots = 0
     cooldown_skipped = 0
     # M501：本轮扫描仓的 S0 闭环元数据分账（只统计真正实扫的仓）。
@@ -928,6 +945,9 @@ def run(*, languages=("java", "python", "solidity"), days: int = 14,
                 new.append(rec)
 
             incomplete_dedup += int(res.get("incomplete_dedup") or 0)
+            if len(incomplete_items) < 20:
+                incomplete_items.extend(
+                    (res.get("incomplete_items") or [])[:20 - len(incomplete_items)])
             records.extend(new)
             state["repos"][slug] = res["entry"]
             scanned_slots += 1
@@ -1001,6 +1021,8 @@ def run(*, languages=("java", "python", "solidity"), days: int = 14,
         "dropped_zombie": int(scout.get("dropped_zombie") or 0),
         "evict_skipped": evict_skipped,
         "incomplete_dedup": incomplete_dedup,
+        # M529：查重不完整明细（最多 20 条；报告正文只列前 5 条）。
+        "incomplete_dedup_items": incomplete_items[:20],
         "recent_90d_roots": sum(1 for r in records if r.get("recent_90d")),
         "cooldown_days": cooldown_days,
         "min_units": int(min_units or 0),
@@ -1049,6 +1071,7 @@ def run(*, languages=("java", "python", "solidity"), days: int = 14,
                              blocked=blocked, cooldown_days=cooldown_days,
                              cooldown_skipped=cooldown_skipped,
                              incomplete_dedup=incomplete_dedup,
+                             incomplete_items=incomplete_items,
                              candidates=len(items),
                              version_stats=version_stats,
                              review=_review),

@@ -160,6 +160,98 @@ MCP_TOOL_IMPL_RE = re.compile(
 MCP_TOOL_ANN_RE = re.compile(r"@\s*(?:[A-Za-z_]\w*\s*\.\s*)*Tool\b")
 MCP_EXEC_METHODS = {"execute", "call", "run", "invoke", "tool"}
 
+# ---- M529：把 CLI `implements Tool` 与注释串台挡在门外 ----
+#
+# 连撞两仓：Avro/Hadoop 的 `implements Tool` 是**命令行子命令**契约
+#     public class DataFileRepairTool implements Tool {
+#         public int run(InputStream stdin, PrintStream out, PrintStream err,
+#                        List<String> args) { … }
+#     }
+# 它和 rebuild 的 MCP Tool 同名不同物；再叠加 Javadoc 里的
+#     /* class or interface … */
+# 被 `MCP_TOOL_IMPL_RE` 匹配成 `class or`，产出 `or.run` 这种畸形单元。
+# 三层判据：
+#   ① 注释先做**等长掩码**，正则只跑掩码版（下标/行号不变）；
+#   ② 类名必须大写开头、不是保留词/英文虚词（`or` 这类直接拒）；
+#   ③ CLI 包/import 或标准 `run(...)` CLI 签名一律排除；裸 `implements Tool`
+#      额外要求文件里有 AI/MCP/Agent 语境，显式 McpTool/FunctionTool/@Tool 免检。
+MCP_CLI_TOOL_PACKAGES = (
+    "org.apache.avro.tool", "org.apache.hadoop.util", "javax.tools",
+    "picocli", "org.apache.commons.cli",
+)
+MCP_CLI_PACKAGE_RE = re.compile(
+    r"(?m)^\s*(?:package|import)\s+(?:static\s+)?(?:"
+    + "|".join(re.escape(p) for p in MCP_CLI_TOOL_PACKAGES)
+    + r")(?:\.[\w.*$]+)?\s*;")
+MCP_CLI_RUN_SIG_RE = re.compile(
+    r"\brun\s*\([^)]*(?:PrintStream|String\s*\[\s*\]\s*args"
+    r"|String\s*\.\.\.\s*args|List\s*<\s*String\s*>\s*args)", re.S)
+MCP_AI_CONTEXT_RE = re.compile(
+    r"\bmcp\w*|\baibot\w*|\bagent\w*|\bllm\w*|langchain|spring\.ai|"
+    r"openai|anthropic|tool_call|function_call|ToolContext", re.I)
+MCP_CLASS_STOPWORDS = frozenset({
+    "or", "and", "for", "if", "to", "in", "of", "on", "at", "as", "is",
+    "it", "by", "be", "do", "we", "no", "so", "up", "an", "the", "this",
+    "that", "class", "interface", "enum", "record", "extends", "implements",
+    "new", "public", "private", "protected", "static", "final", "void",
+    "return", "null", "true", "false", "package", "import", "try", "catch",
+    "finally", "throw", "throws", "switch", "case", "default", "break",
+    "continue", "while", "else", "super", "instanceof", "synchronized",
+})
+
+
+def _mask_java_comments(text: str) -> str:
+    """把 `//`、`/* */` 注释替换成等长空格（换行保留，下标偏移不变）。
+
+    只掩码注释，不碰字符串/字符字面量（注释符常出现在 URL/正则字面量里）。
+    """
+    out = list(text or "")
+    i, n = 0, len(out)
+    quote = ""
+    while i < n:
+        ch = out[i]
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and out[i + 1] == "/":
+            while i < n and out[i] != "\n":
+                out[i] = " "
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and out[i + 1] == "*":
+            out[i] = " "
+            out[i + 1] = " "
+            i += 2
+            while i < n and not (out[i] == "*" and i + 1 < n
+                                 and out[i + 1] == "/"):
+                if out[i] != "\n":
+                    out[i] = " "
+                i += 1
+            if i < n:
+                out[i] = " "
+                if i + 1 < n:
+                    out[i + 1] = " "
+                i += 2
+            continue
+        i += 1
+    return "".join(out)
+
+
+def _valid_mcp_class_name(name: str) -> bool:
+    """M529：类名必须像 Java 类型（大写开头、非保留词/虚词、非残缺名）。"""
+    if not name or len(name) < 2 or not name[0].isupper():
+        return False
+    return name.lower() not in MCP_CLASS_STOPWORDS
+
 
 def _brace_match(text: str, open_idx: int) -> int:
     """从 open_idx 处的 '{' 起做花括号配平，返回匹配的 '}' 下标（找不到返回 -1）。"""
@@ -1282,12 +1374,17 @@ class JavaSlicer:
         这类私有 helper 里）。
         """
         out: List[CodeUnit] = []
-        for cm in MCP_TOOL_IMPL_RE.finditer(text):
+        masked = _mask_java_comments(text)
+        cli_package = bool(MCP_CLI_PACKAGE_RE.search(masked))
+        ai_context = bool(MCP_AI_CONTEXT_RE.search(masked))
+        for cm in MCP_TOOL_IMPL_RE.finditer(masked):
             cls_name, iface = cm.group(1), cm.group("iface")
-            head = text[max(0, cm.start() - 600): cm.start()]
+            if not _valid_mcp_class_name(cls_name):
+                continue             # M529：注释串台/残缺名（or、and…）直接拒
+            head = masked[max(0, cm.start() - 600): cm.start()]
             if CTRL_KIND_RE.search(head):
                 continue                 # HTTP Controller 已有路由单元，不混标
-            class_open = text.find("{", cm.end())
+            class_open = masked.find("{", cm.end())
             if class_open < 0:
                 continue
             class_close = _brace_match(text, class_open)
@@ -1296,6 +1393,17 @@ class JavaSlicer:
             cbody = text[class_open + 1: class_close]
             methods = self._scan_java_methods(cbody, text, class_open)
             if not methods:
+                continue
+            # M529：CLI Tool 契约排除 —— 包/import 命中已知 CLI 包，或执行方法
+            # `run` 是标准命令行签名（Avro/Hadoop 形态），整类不产单元。
+            if cli_package or any(
+                    name == "run" and MCP_CLI_RUN_SIG_RE.search(src)
+                    for name, _s, _e, src, _a in methods):
+                continue
+            # M529：裸 `implements Tool` 需要 AI/Agent 语境；显式 McpTool /
+            # FunctionTool / 类上有 `@Tool` 注解的继续直接放行。
+            has_tool_ann = bool(MCP_TOOL_ANN_RE.search(head[-400:]))
+            if iface == "Tool" and not has_tool_ann and not ai_context:
                 continue
             execs: list[tuple[str, int, int, str, list[str]]] = []
             helpers: list[str] = []

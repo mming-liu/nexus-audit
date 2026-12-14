@@ -125,9 +125,9 @@ COUNTS = {"n": 0}
 
 # Tier 1 断言数的离线基线：任何断言被悄悄跳过（缩水）都会在收尾处判红。
 # 新增/迁移断言时同步改这个数 —— 这是有意的"改基线要留痕"。
-# 2,268 = Tier 1 实际执行数（含「失败清单为空」与「未探测」两条，不含本行自检）。
-# v1.5.45 校准（+17：[366] M525–M528 回归锁）。
-TIER1_OFFLINE_BASELINE = 2268
+# 2,275 = Tier 1 实际执行数（含「失败清单为空」与「未探测」两条，不含本行自检）。
+# v1.5.46 校准（+7：[367] M529–M530 回归锁）。
+TIER1_OFFLINE_BASELINE = 2275
 
 
 def check(label: str, got, want) -> None:
@@ -14792,7 +14792,7 @@ check("M491：签名下载 QiniuCloud.makeUrl 仍归 B SERVER_BUILT_REDIRECT",
 # --- M492：Java `implements Tool` / Python `@mcp.tool` 入口发现 ---
 _M492_REPO = Path(_ws_mkdtemp("smoke_m492_java_"))
 (_M492_REPO / "QueryRecords.java").write_text(
-    "package x;\n"
+    "package com.acme.aibot;\n"
     "public class QueryRecords implements Tool {\n"
     "  @Override\n"
     "  public Object execute(String arguments) throws Exception {\n"
@@ -15871,6 +15871,11 @@ def _fresh517(*_a, **_k):
             "evidence_urls": [], "checked_at": "", "coverage": {}}
 
 
+_REAL_DB364 = ROOT / ".state" / "nexus.db"
+_REAL_DB_MTIME = (_REAL_DB364.stat().st_mtime_ns
+                  if _REAL_DB364.is_file() else None)
+
+
 def _hunt517():
     return daily_hunt.run(
         limit=1, state_path=_M517 / "hunt_state.json",
@@ -15909,8 +15914,9 @@ _conn517.close()
 check("M517：case-update 双写 → cases.status 同步",
       (_r517c.returncode, _case_row[0] if _case_row else None),
       (0, "pending_triage"))
-check("M517：默认路径库未被创建（沙箱注入生效）",
-      (ROOT / ".state" / "nexus.db").is_file(), False)
+check("M517：默认路径库未被本次测试写入（沙箱注入生效）",
+      (_REAL_DB364.stat().st_mtime_ns
+       if _REAL_DB364.is_file() else None), _REAL_DB_MTIME)
 
 # ---- M518：policy_loader 正常加载 + 坏配置/缺文件回退 ----
 from core.context import policy_loader as _pl364              # noqa: E402
@@ -15972,6 +15978,8 @@ check("M519：B 板高敏雷达（远程可达）→ needs_review=True",
 
 # ---- M519②：cli.py stats --json（沙箱库，不建实盘 .state）----
 _M519_JSON = _M517 / "stats.json"
+_REAL_DB_MTIME2 = (_REAL_DB364.stat().st_mtime_ns
+                   if _REAL_DB364.is_file() else None)
 _r519 = subprocess.run(
     [sys.executable, str(ROOT / "cli.py"), "stats",
      "--db", str(_M517_DB), "--refresh",
@@ -15983,8 +15991,9 @@ check("M519：stats --json 计数正确（轮次/分档/闭环）",
       (_r519.returncode, _s519["scan_runs"], _s519["tiers"]["A1"],
        _s519["cases"]["submitted"], _s519["cases"]["closure_rate"]),
       (0, 1, 1, 1, 0.0))
-check("M519：stats 不创建实盘 .state 库",
-      (ROOT / ".state" / "nexus.db").is_file(), False)
+check("M519：stats 不写实盘 .state 库",
+      (_REAL_DB364.stat().st_mtime_ns
+       if _REAL_DB364.is_file() else None), _REAL_DB_MTIME2)
 # M519：门标必须同时进「报告头」与「JSON summary」（空盘日可静默归档的凭证）。
 # 本轮夹具是无 SECURITY.md 证据的 sqli → A2（不是 A1），正好验证"无异常 → 不叫人"。
 _j517 = json.loads((_M517 / "R.json").read_text(encoding="utf-8"))
@@ -16420,6 +16429,113 @@ check("M526：正则卫生扫描覆盖 detectors 子包且零问题",
 check("M527：cli doctor 委托 core.doctor.run_doctor",
       "from core.doctor import run_doctor"
       in (ROOT / "cli.py").read_text(encoding="utf-8"), True)
+
+# ================= [367] M529–M530：v1.5.46 回归锁 =================
+print("\n[367] M529–M530：Java MCP Tool 收紧 / 注释掩码 / 查重明细")
+
+from core.slicer import java_servlet as _jserv367                # noqa: E402
+
+_M529 = Path(_ws_mkdtemp("smoke_m529_"))
+_M529_FILES = {
+    "avro/DataFileRepairTool.java": (
+        "package org.apache.avro.tool;\n"
+        "import java.io.InputStream;\n"
+        "import java.io.PrintStream;\n"
+        "import java.util.List;\n"
+        "public class DataFileRepairTool implements Tool {\n"
+        "  public int run(InputStream stdin, PrintStream out, PrintStream err,\n"
+        "                 List<String> args) { return 0; }\n"
+        "}\n"),
+    "hadoop/Dump.java": (
+        "package org.apache.hadoop.fs;\n"
+        "import org.apache.hadoop.util.Tool;\n"
+        "public class Dump implements Tool {\n"
+        "  public int run(String[] args) { return 0; }\n"
+        "}\n"),
+    "avro/InduceSchemaTool.java": (
+        "package org.apache.avro.tool;\n"
+        "/**\n"
+        " * class or interface should not become a unit\n"
+        " */\n"
+        "public class InduceSchemaTool implements Tool {\n"
+        "  public int run(String[] args) { return 0; }\n"
+        "}\n"),
+    "rebuild/QueryRecords.java": (
+        "package com.rebuild.core.aibot2.tool;\n"
+        "public class QueryRecords implements Tool {\n"
+        "  public Object tool(String arguments) throws Exception {\n"
+        "    return arguments;\n"
+        "  }\n"
+        "}\n"),
+    "x/Foo.java": (
+        "package x;\n"
+        "public class Foo implements McpTool {\n"
+        "  public Object call(String a) { return a; }\n"
+        "}\n"),
+    "x/Bar.java": (
+        "package x;\n"
+        "@Tool(name = \"q\")\n"
+        "public class Bar implements Tool {\n"
+        "  public Object tool(String a) { return a; }\n"
+        "}\n"),
+}
+for _rel367, _src367 in _M529_FILES.items():
+    _p367 = _M529 / _rel367
+    _p367.parent.mkdir(parents=True, exist_ok=True)
+    _p367.write_text(_src367, encoding="utf-8")
+_M529_UNITS = JavaSlicer(_M529).extract_entry_units()
+_M529_MCP = sorted(u.unit_name for u in _M529_UNITS
+                   if u.entry_kind == "mcp_tool")
+check("M529：CLI Tool（Avro/Hadoop）零单元，Javadoc 不再产出 or.run",
+      (_M529_MCP, [n for n in (u.unit_name for u in _M529_UNITS)
+                   if n.startswith("or.")]),
+      (["Bar.tool", "Foo.call", "QueryRecords.tool"], []))
+check("M529：类名合法性（大写开头 + 非虚词）",
+      (_jserv367._valid_mcp_class_name("QueryRecords"),
+       _jserv367._valid_mcp_class_name("or"),
+       _jserv367._valid_mcp_class_name("and")), (True, False, False))
+_mask367 = _jserv367._mask_java_comments(
+    'class A { // class or interface\n /* class or */ void f() {} }')
+check("M529：注释掩码等长且注释内容不参与匹配",
+      (len(_mask367), "class or" in _mask367.splitlines()[0],
+       _jserv367.MCP_TOOL_IMPL_RE.search(_mask367) is None),
+      (len('class A { // class or interface\n /* class or */ void f() {} }'),
+       False, True))
+# 裸 `implements Tool` 无 AI 语境 → 0 单元；有 aibot 包 → 正常召回
+_M529_PLAIN = Path(_ws_mkdtemp("smoke_m529_plain_"))
+(_M529_PLAIN / "PlainTool.java").write_text(
+    "package example.tools;\n"
+    "public class PlainTool implements Tool {\n"
+    "  public Object tool(String a) { return a; }\n"
+    "}\n", encoding="utf-8")
+check("M529：裸 implements Tool 无 AI 语境 → 不产单元",
+      [u.unit_name for u in JavaSlicer(_M529_PLAIN).extract_entry_units()
+       if u.entry_kind == "mcp_tool"], [])
+
+# M529③：报告正文「查重不完整」明细
+from core.context import live_hunt_report as _lhr367           # noqa: E402
+_ITEMS367 = [{"slug": f"acme/repo{i}", "category": "sqli",
+              "unit": f"Ctl{i}.run"} for i in range(6)]
+_DETAIL367 = _lhr367.format_incomplete_dedup(_ITEMS367)
+check("M529：查重明细最多 5 条 + 余量提示",
+      (len(_DETAIL367), "另有 1 条" in _DETAIL367[-1],
+       "acme/repo0 ｜ sqli ｜ Ctl0.run" in _DETAIL367[0]),
+      (6, True, True))
+_HDR367 = daily_hunt._header(
+    [], {}, days=14, languages=["java"], evicted=[],
+    summary={"total": 0, "board_a": 0, "board_b": 0}, blocked=0,
+    incomplete_dedup=1,
+    incomplete_items=[{"slug": "acme/repo", "category": "cmdi",
+                       "unit": "Cmd.run"}])
+check("M529：报告头在「证据不足未列」下方列明细",
+      ("证据不足未列：1 条" in _HDR367
+       and "查重不完整明细" in _HDR367
+       and "acme/repo ｜ cmdi ｜ Cmd.run" in _HDR367), True)
+check("M529：incomplete_dedup=0 时不打印明细块",
+      "查重不完整明细" in daily_hunt._header(
+          [], {}, days=14, languages=["java"], evicted=[],
+          summary={"total": 0, "board_a": 0, "board_b": 0}, blocked=0,
+          incomplete_dedup=0, incomplete_items=[]), False)
 
 check("M148：失败清单为空", len(FAILS), 0)
 

@@ -522,6 +522,29 @@ def compute_needs_review(records: list[dict],
     return {"needs_review": bool(reasons), "reasons": reasons}
 
 
+def format_incomplete_dedup(items, *, limit: int = 5) -> list[str]:
+    """M529：把「查重不完整」的根因压成报告正文行（最多 `limit` 条）。
+
+    `daily_hunt` 会把 NVD 熔断 / GitHub Issue 限流导致既没进 A 也没进 B 的
+    根因计数汇总到页眉；只有数字没有明细时，人工复核无从下手。这里把
+    `slug / category / unit` 紧凑列在「证据不足未列」行下方，页眉与正文
+    互相印证（详情仍以 `benchmarks/results/daily_hunt.json` 为准）。
+    """
+    rows = [x for x in (items or []) if isinstance(x, dict)]
+    if not rows:
+        return []
+    lines: list[str] = []
+    for item in rows[:max(0, int(limit))]:
+        slug = str(item.get("slug") or "?")
+        category = str(item.get("category") or "?")
+        unit = str(item.get("unit") or "?")
+        lines.append(f"  - {slug} ｜ {category} ｜ {unit}")
+    rest = len(rows) - max(0, int(limit))
+    if rest > 0:
+        lines.append(f"  - …另有 {rest} 条（见 benchmarks/results/daily_hunt.json）")
+    return lines
+
+
 def _impact(rec: dict) -> int:
     score = _CATEGORY_IMPACT.get(str(rec.get("category") or "").lower(), 50)
     if rec.get("default_config") is True:
