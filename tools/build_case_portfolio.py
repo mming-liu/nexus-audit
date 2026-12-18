@@ -315,7 +315,8 @@ def render(data: dict, generated_at: str | None = None) -> str:
         "",
         "## 三、口径（别把数量当战果）",
         "",
-        "- 8 单 = 已建档的交单包，不代表 8 个已确认漏洞；`pending_*` 一律按"
+        f"- {stats['total']} 单 = 已建档的交单包，不代表 "
+        f"{stats['total']} 个已确认漏洞；`pending_*` 一律按"
         "“等待对方处理”计，不按“已确认”计。",
         "- `CAN-*` 是 MITRE 工单号（预留/跟踪），不是 CVE 编号；"
         "只有出现公开 CVE 记录才能写“已分配”。",

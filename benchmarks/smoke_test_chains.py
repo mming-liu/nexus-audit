@@ -15045,7 +15045,7 @@ check("M495：工具回填的 unverified 可在元数据补齐后重评",
 # --- M496：cases.json 单一事实源 + finding_events 追加读写 ---
 _M496_DATA = _bcp360.load_cases()
 _M496_CASES = _M496_DATA["cases"]
-check("M496：cases.json 收编 8 单", len(_M496_CASES), 8)
+check("M496：cases.json 收编 9 单", len(_M496_CASES), 9)
 check("M496：case_id 无重复",
       len({c["case_id"] for c in _M496_CASES}), len(_M496_CASES))
 check("M496：字段完整（10 个必需字段）",
@@ -15064,9 +15064,9 @@ check("M496：资产索引对外编号已脱敏（CAN 原文不出现）",
       "CAN-2026-2042689" in _M496_PORTFOLIO, False)
 check("M496：资产索引对外编号已脱敏（GHSA 原文不出现）",
       "GHSA-368h-5897-269p" in _M496_PORTFOLIO, False)
-check("M496：资产索引保留掩码编号与 8 单计数",
+check("M496：资产索引保留掩码编号与 9 单计数",
       ("CAN-••••-2689" in _M496_PORTFOLIO
-       and "建档单数 | **8**" in _M496_PORTFOLIO), True)
+       and "建档单数 | **9**" in _M496_PORTFOLIO), True)
 _M496_EVENTS = Path(_ws_mkdtemp("smoke_m496_events_")) / "finding_events.jsonl"
 _fe360.append_event("acme/app|sqli|Ctl.run", "new", "pending_review",
                     actor="agent", note="first", ts="2026-11-30T10:00:00+08:00",

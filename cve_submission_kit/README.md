@@ -1,6 +1,6 @@
 # CVE 傻瓜式三步交单套件（2026-11-08）
 
-> **机器事实源（v1.5.37 / M496）**：[`cases.json`](cases.json) 收编 01–08 共 8 单，
+> **机器事实源（v1.5.37 / M496）**：[`cases.json`](cases.json) 收编 01–09 共 9 单，
 > 记录 channel / external_id / status / submitted_at / last_followup_at /
 > closed_with_credit 等字段；本 README 只做叙述，**编号与状态以 JSON 为准**。
 > 状态流转追加进 `benchmarks/results/finding_events.jsonl`（append-only），
@@ -45,3 +45,15 @@
 
 > 触发前提：2.x 需 `oss.type=local`、4.x 需 `storage.type=local`；默认 `minio` / `s3` 下
 > 只有 CWE-862 对象删除面，CWE-22 不适用。核验记录见文件第 0 节（默认值 / release tag / Issues 查重）。
+
+## v1.5.46 新增归档（防御修复包，未外发）
+
+| # | 单 | 文件 | 披露入口 | CWE | 状态 |
+|---|---|---|---|---|---|
+| 9 | FastChannels 未授权读回型 SSRF | [09_fastchannels.md](09_fastchannels.md) | GitHub Private Vulnerability Reporting 未开启（待批准后发不含细节的通道请求）/ MITRE CVE.org | CWE-918 | **已归档，未外发**（2026-12-18） |
+
+> 最新正式版 `v6.4.0`（commit `0984b5e703980d9977fdb6abb05d7b53c89d4542`）已确认受影响；
+> 默认未授权，开启管理员登录后 `/images/` 仍公开。`/images/proxy/<img_type>/<hash_ext>`、
+> `/posters/<filename>` 与后台 `prewarm_logo_cache` 共用 `_fetch_and_cache`，补丁统一落在该 sink。
+> 2026-12-18 本机回环双态：`pre=FAIL 200` → `post=PASS 403`；未向任何线上实例发包，
+> 未发送任何 Issue/Advisory/邮件。

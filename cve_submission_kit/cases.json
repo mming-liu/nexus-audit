@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-11-30",
+  "updated_at": "2026-12-18",
   "_field_notes": {
-    "case_id": "稳定主键，与套件文件同名前缀（01_metasfresh … 08_youlai_boot）",
+    "case_id": "稳定主键，与套件文件同名前缀（01_metasfresh … 09_fastchannels）",
     "slug": "owner/repo（GitHub）",
     "cwe": "主 CWE；复合场景用 / 分隔（只描述类目，不代表已评级）",
     "channel": "ghsa | mitre | issue | archived_only（对外披露渠道）",
@@ -109,6 +109,18 @@
       "last_followup_at": "2026-11-27",
       "closed_with_credit": false,
       "kit_path": "cve_submission_kit/08_youlai_boot.md"
+    },
+    {
+      "case_id": "09_fastchannels",
+      "slug": "kineticman/FastChannels",
+      "cwe": "CWE-918",
+      "channel": "archived_only",
+      "external_id": "",
+      "status": "archived",
+      "submitted_at": "",
+      "last_followup_at": "2026-12-18",
+      "closed_with_credit": false,
+      "kit_path": "cve_submission_kit/09_fastchannels.md"
     }
   ]
 }
