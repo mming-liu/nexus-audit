@@ -33,6 +33,77 @@ from core.sandbox.web_docker_verifier import WebDockerVerifier
 from core.slicer.web_treesitter import WebTreeSitterSlicer
 
 
+# --- agent-hub 统一飞书发信（daily-hunt 可选推送，失败静默降级，不影响退出码） ---
+AGENT_HUB_ROOT = r"C:\myFloders\git\agent-hub"
+AGENT_HUB_PYTHON = r"C:\myFloders\git\agent-hub\.venv\Scripts\python.exe"
+NEXUS_NOTIFY_PROJECT = "nexus-audit"
+
+
+def _daily_hunt_level(board_a: int) -> str:
+    """板块 A 命中 -> warn（醒目提示高价值），否则 info。"""
+    return "warn" if int(board_a or 0) > 0 else "info"
+
+
+def _daily_hunt_notify_skipped(no_notify: bool, dry_run: bool, *,
+                               check_pytest: bool = True) -> bool:
+    """--no-notify / NEXUS_NO_NOTIFY=1 / pytest 环境 / dry-run 都跳过真实发信。
+
+    ``check_pytest`` 为 False 时（单测注入显式 runner）不再因
+    ``PYTEST_CURRENT_TEST`` 自动跳过，便于离线校验参数拼装。
+    """
+    if no_notify or dry_run:
+        return True
+    if os.environ.get("NEXUS_NO_NOTIFY") == "1":
+        return True
+    if check_pytest and os.environ.get("PYTEST_CURRENT_TEST"):
+        return True
+    return False
+
+
+def _send_daily_hunt_notify(
+    *, level: str, title: str, body: str, runner=None, timeout: int = 15,
+) -> bool:
+    """子进程调用 agent-hub 的 ``core.feishu_send``；任何异常静默降级返回 False。"""
+    runner = runner or subprocess.run
+    try:
+        runner(
+            [AGENT_HUB_PYTHON, "-m", "core.feishu_send",
+             "--project", NEXUS_NOTIFY_PROJECT, "--level", level,
+             "--title", title, "--body", body],
+            cwd=AGENT_HUB_ROOT, timeout=timeout,
+            capture_output=True, text=True, check=False,
+        )
+        return True
+    except Exception:  # noqa: BLE001 - 发信失败绝不影响 daily-hunt 退出码与输出
+        return False
+
+
+def _notify_daily_hunt(res: dict, *, no_notify: bool = False,
+                       dry_run: bool = False, runner=None) -> bool:
+    """daily-hunt 汇总后可选推送飞书；不抛异常、不改变原退出码与输出。"""
+    dry_run = dry_run or bool(res.get("dry_run"))
+    # 注入 runner 视为测试显式接入：不再因 pytest 环境自动降级（--no-notify/
+    # dry-run 与 NEXUS_NO_NOTIFY 仍生效）。
+    if _daily_hunt_notify_skipped(no_notify, dry_run, check_pytest=runner is None):
+        return False
+    d = res.get("daily") or {}
+    board_a = int(d.get("board_a", 0))
+    board_b = int(d.get("blocked", 0))
+    level = _daily_hunt_level(board_a)
+    report = res.get("report") or ""
+    body_lines = [
+        f"候选 {d.get('candidates', 0)} ｜ 新增根因 {d.get('new_roots', 0)}",
+        f"板块 A {board_a} ｜ 板块 B {board_b} ｜ "
+        f"冷却跳过 {d.get('cooldown_skipped', 0)}",
+    ]
+    if report:
+        body_lines.append(f"报告：{report}")
+    title = "每日巡猎简报（板块 A 命中）" if board_a > 0 else "每日巡猎简报"
+    return _send_daily_hunt_notify(
+        level=level, title=title, body="\n".join(body_lines), runner=runner,
+    )
+
+
 def build_report(repo: str, hypotheses, poc_results, skipped_skeptic: int) -> str:
     ran = sum(1 for r in poc_results if r.sandbox_ran)
     confirmed = sum(1 for r in poc_results if r.sandbox_ran and r.verified)
@@ -2443,6 +2514,12 @@ def cmd_daily_hunt(args) -> int:
     if not res.get("dry_run"):
         print(f"[daily-hunt] 报告 → {res['report']}；JSON → {res['json']}；"
               f"账本 → {res['state_path']}")
+    # 可选飞书推送：级别按板块 A 命中判定，失败静默降级，不影响退出码与输出。
+    _notify_daily_hunt(
+        res,
+        no_notify=getattr(args, "no_notify", False),
+        dry_run=bool(res.get("dry_run")),
+    )
     return 0 if res.get("ok") else 1
 
 
@@ -3122,6 +3199,9 @@ def main():
     p_daily.add_argument("--refresh-advisories", action="store_true",
                          help="强制刷新全局 GitHub Advisory 缓存（默认 24h 复用）")
     p_daily.add_argument("--dry-run", action="store_true")
+    p_daily.add_argument("--no-notify", action="store_true",
+                         help="跳过本次 daily-hunt 的飞书推送（另受 NEXUS_NO_NOTIFY=1 "
+                              "与 pytest 环境自动降级控制）")
     p_daily.add_argument("--db", default=None, metavar="DB",
                          help="M517：状态库路径（默认 .state/nexus.db）")
     p_org = sub.add_parser(
