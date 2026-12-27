@@ -1117,6 +1117,9 @@ def dedup(slug: str, category: str, unit: str, *,
                 global_issues = query_github_issues_global_file(
                     (slug.split("/")[-1] if slug else ""), _stem)
             else:
+                # M534：skipped_generic 是设计内跳过（泛化名不烧全网 Issue
+                # 配额）：ok=True、total=0 不阻断 FRESH，但 evidence_gaps
+                # 会记 github_global_issues:skipped_generic（覆盖缺口，不是失败）。
                 global_issues = {"ok": True, "total": 0, "ids": [], "url": "",
                                  "error": "skipped_generic"}
         _gadv_items = [x for x in (global_adv.get("items") or []) if x.get("id")]

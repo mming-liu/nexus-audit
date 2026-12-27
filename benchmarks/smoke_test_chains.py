@@ -125,10 +125,11 @@ COUNTS = {"n": 0}
 
 # Tier 1 断言数的离线基线：任何断言被悄悄跳过（缩水）都会在收尾处判红。
 # 新增/迁移断言时同步改这个数 —— 这是有意的"改基线要留痕"。
-# 2,292 = Tier 1 实际执行数（含「失败清单为空」与「未探测」两条，不含本行自检）。
+# 2,299 = Tier 1 实际执行数（含「失败清单为空」与「未探测」两条，不含本行自检）。
 # v1.5.47 校准（+10：[368] M531 回归锁，含审核补强边界反例）。
 # M532 校准（+7：[369] Python 测试文件名降噪：4 正例 + 3 反例）。
-TIER1_OFFLINE_BASELINE = 2292
+# M533/M534 校准（+7：[370] 雷达口径文案 + [371] tag 回填/证据缺口落盘）。
+TIER1_OFFLINE_BASELINE = 2299
 
 
 def check(label: str, got, want) -> None:
@@ -15972,9 +15973,9 @@ _B_RADAR = {"slug": "acme/b", "repo": "b", "category": "authz",
             "stale": False, "noise_code": "UNVERIFIED_WILD_AUTHZ"}
 _rev_radar = _lhr360.compute_needs_review(
     [_B_RADAR], {"failed": 0})
-check("M519：B 板高敏雷达（远程可达）→ needs_review=True",
+check("M519：B 板远程高敏复核项（远程可达）→ needs_review=True",
       (_rev_radar["needs_review"],
-       any("B板远程高敏雷达" in x for x in _rev_radar["reasons"])),
+       any("B板远程高敏复核项" in x for x in _rev_radar["reasons"])),
       (True, True))
 
 # ---- M519②：cli.py stats --json（沙箱库，不建实盘 .state）----
@@ -16696,6 +16697,109 @@ for _m532_file in ("app/contest_service.py",
           wild_noise.classify({"category": "xss", "unit": "handler.view",
                                "file": _m532_file}).get("blocked"),
           False)
+
+# ================= [370] M533：页眉复核门标 vs 雷达小节口径对齐 =================
+print("\n[370] M533：compute_needs_review 标签与雷达小节口径说明对齐")
+
+
+def _m533_rec(repo: str, unit: str, *, code: str = "UNVERIFIED_WILD_AUTHZ",
+              **over) -> dict:
+    rec = {"repo": repo, "slug": f"acme/{repo}", "category": "authz",
+           "unit": unit, "file": "C.java", "line": 1, "status": "UNKNOWN",
+           "noise_code": code, "routes": [unit], "head_age_days": 1.0,
+           "head_commit_date": "2026-12-01", "max_head_age_days": 180,
+           "stale": False, "head_sha": "c" * 40,
+           "permalink": ("https://github.com/acme/" + repo + "/blob/"
+                         + "c" * 40 + "/C.java#L1")}
+    rec.update(over)
+    return rec
+
+
+_M533_SIX = [_m533_rec("r", f"C.deleteUser{i}") for i in range(1, 7)]
+_M533_MCP = _m533_rec(
+    "mcp", "run_cmd", category="cmdi", code="AUTHZ_CLASS_OR_BASE_GUARD",
+    entry_kind="mcp_tool", mcp_remote_exposed=True, ai_policy="restricted")
+_M533_RECORDS = _M533_SIX + [_M533_MCP]
+_M533_REVIEW = _lhr360.compute_needs_review(_M533_RECORDS, {"failed": 0})
+check("M533：门标=6 条权重≥3 + 1 条远程 MCP 高危（无每仓上限、标签改名）",
+      _M533_REVIEW["reasons"], ["B板远程高敏复核项=7"])
+check("M533：雷达展示仍每仓封顶 5 且只认 UNVERIFIED_WILD_AUTHZ（不改口径）",
+      {k: len(v) for k, v in _lhr360._radar_rows(_M533_RECORDS).items()},
+      {"r": 5})
+_M533_REPORT = _lhr360.render_report(_M533_RECORDS)
+_M533_SECTION = _M533_REPORT.split(
+    "### 高敏写接口雷达", 1)[1].split("\n## ", 1)[0]
+check("M533：雷达小节写明与门标不是同一口径（不要求一致）",
+      ("B板远程高敏复核项" in _M533_SECTION
+       and "每仓最多 5 条" in _M533_SECTION
+       and "不设每仓上限" in _M533_SECTION
+       and "不要求一致" in _M533_SECTION), True)
+
+# ================= [371] M534：缓存 tag 回填版本证据 + 证据缺口落盘 =================
+print("\n[371] M534：tag 回填 version_evidence / evidence_complete+gaps 落盘")
+from core.context import live_hunt as _lh534                   # noqa: E402
+from core.context import upstream_sync as _us534             # noqa: E402
+
+_M534_ROOT = Path(_ws_mkdtemp("m534_"))
+_M534_SRC = _M534_ROOT / "origin_src"
+_M534_SRC.mkdir(parents=True)
+(_M534_SRC / "app.py").write_text(
+    "def run(q):\n    return q\n", encoding="utf-8")
+for _M534_GIT in (["init", "-q"],
+                  ["config", "user.email", "s@e.com"],
+                  ["config", "user.name", "s"],
+                  ["add", "."], ["commit", "-qm", "v1"],
+                  ["tag", "v1.0.0"]):
+    subprocess.run(["git", *_M534_GIT], cwd=_M534_SRC, check=True,
+                   capture_output=True, text=True)
+_M534_HEAD = subprocess.run(["git", "rev-parse", "HEAD"], cwd=_M534_SRC,
+                            capture_output=True, text=True).stdout.strip()
+_M534_CACHE = _M534_ROOT / "cache"
+with _mock395.patch.object(_us534, "remote_url",
+                           return_value=_M534_SRC.resolve().as_uri()):
+    _M534_SYNC = _us534.sync_repo("acme/tagged", dest_root=_M534_CACHE)
+_M534_TAGS = subprocess.run(
+    ["git", "tag", "-l"], cwd=_M534_SYNC.get("path", str(_M534_ROOT)),
+    capture_output=True, text=True).stdout.split()
+check("M534：sync_repo 补取 tags（--no-tags 缓存里不再是空 tag 表）",
+      (_M534_SYNC.get("status"), _M534_SYNC.get("head_sha"), _M534_TAGS),
+      ("OK", _M534_HEAD, ["v1.0.0"]))
+check("M534：_cached_tag_for 能读到 tag（cache_git_tags 回填复活）",
+      _lhr360._cached_tag_for(
+          {"slug": "acme/tagged", "head_sha": _M534_HEAD},
+          cache_root=_M534_CACHE), "v1.0.0")
+_M534_BF_REC = _m495_rec(slug="acme/tagged", repo="tagged",
+                         head_sha=_M534_HEAD)
+_M534_BF = _lhr360.backfill_version_evidence(
+    [_M534_BF_REC], metadata_path=_M534_ROOT / "no_meta.json",
+    cache_root=_M534_CACHE)
+check("M534：backfill 用 cache_git_tags 填 version_evidence",
+      (_M534_BF_REC.get("version_evidence"),
+       _M534_BF_REC.get("version_verified"),
+       _M534_BF_REC.get("version_source"), _M534_BF.get("verified")),
+      ("through v1.0.0", True, "cache_git_tags", 1))
+
+
+def _m534_dedup(*_a, **_k):
+    return {"status": "ZERO_RECORD_FRESH", "matched_ids": [],
+            "matched_items": [], "repo_cve_hints": [], "sources": {},
+            "evidence_urls": [], "checked_at": "2026-12-27 00:00:00",
+            "coverage": {"github_global_issues": "skipped"},
+            "evidence_complete": False,
+            "evidence_gaps": ["github_global_issues:skipped_generic"]}
+
+
+_M534_RECORDS = _lh534.run_one(
+    _M534_SRC, slug="acme/tagged",
+    roots=[{"category": "sqli", "unit_name": "run",
+            "file": str(_M534_SRC / "app.py"), "line": 1,
+            "routes": ["/run"], "affected_routes": 1, "entry_kind": "http"}],
+    dedup_fn=_m534_dedup)
+_M534_RUN_REC = _M534_RECORDS[0] if _M534_RECORDS else {}
+check("M534：run_one 把 evidence_complete / evidence_gaps 落进记录",
+      (_M534_RUN_REC.get("evidence_complete"),
+       _M534_RUN_REC.get("evidence_gaps")),
+      (False, ["github_global_issues:skipped_generic"]))
 
 check("M148：失败清单为空", len(FAILS), 0)
 

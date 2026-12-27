@@ -113,6 +113,12 @@ def sync_repo(slug: str, dest_root: Path = CACHE_ROOT,
     M408：首次 clone 限时 `clone_timeout`（M412 调优为 180s）；**只有** git
     明确报"不支持 --filter"时才回退第二次 clone。超时/网络错误直接清理并
     返回 UNKNOWN —— 消灭"超时 300s 再全量重跑 300s"的双倍卡死。
+
+    M534：每次成功 clone/fetch 后再 best-effort 补取一次 tags。缓存克隆
+    带 `--no-tags`（且 `remote.origin.tagOpt=--no-tags`），此前
+    `live_hunt_report._cached_tag_for()` 的 `git tag --contains HEAD` 永远
+    为空 —— A 板 `version_evidence` 的 cache_git_tags 回填成了死路。
+    补 tag 失败只影响版本证据，不影响代码扫描，故忽略返回码。
     """
     dest_root.mkdir(parents=True, exist_ok=True)
     dest = dest_root / safe_dirname(slug)
@@ -159,6 +165,9 @@ def sync_repo(slug: str, dest_root: Path = CACHE_ROOT,
             return {"status": "UNKNOWN", "reason": f"clone_failed: {out[-300:]}",
                     "slug": slug, "branch": "", "path": str(dest)}
         branch = _current_branch(dest, slug)
+    # M534：显式 --tags 覆盖历史缓存里的 remote.origin.tagOpt=--no-tags。
+    _git(["fetch", "--depth", str(depth), "--tags", "origin"],
+         cwd=dest, timeout=180)
     rc, sha = _git(["rev-parse", "HEAD"], cwd=dest, timeout=30)
     if rc != 0:
         return {"status": "UNKNOWN", "reason": "rev_parse_failed",

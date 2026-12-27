@@ -81,8 +81,9 @@ verdict 路由全覆盖 / 缓存指纹算法稳定 / 35 类补丁器就位 / PoC
     正则编译失败 → 逐组回退内置默认并打 warning，不崩溃；
   - 与历史硬编码**逐字等价**（OWASP 1,355 / 复现 sha256 均已核对）。
 - **M519 异常驱动复核门标 + `cli.py stats`**：
-  - `compute_needs_review()` 只在 A1≥1、B 板远程高敏雷达、`failed>0`、
-    A 板版本未验证、查重不完整时置 `true` 并给出原因；
+  - `compute_needs_review()` 只在 A1≥1、B 板远程高敏复核项（含远程 MCP 高危、
+    无每仓上限；与报告雷达小节展示口径不同）、`failed>0`、A 板版本未验证、
+    查重不完整时置 `true` 并给出原因；
   - 空盘日报告头与 `daily_hunt.json` 的 `summary` 显式写
     `needs_review: false`（无需人工复核），不再每天空过盘；
   - `python cli.py stats [--json] [--db …]`：扫描轮次、A1/A2/A3 分布、

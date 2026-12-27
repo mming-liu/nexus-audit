@@ -227,7 +227,11 @@ def run_one(repo: Path, *, slug: str | None = None, offline: bool = False,
         rec.update({k: dd.get(k, rec.get(k)) for k in
                     ("status", "matched_ids", "matched_items",
                      "repo_cve_hints", "sources", "evidence_urls",
-                     "checked_at", "coverage")})
+                     "checked_at", "coverage", "evidence_complete",
+                     "evidence_gaps")})
+        # M534：M359 算出的 evidence_complete / evidence_gaps 此前在这里被
+        # 丢掉。github_global_issues 因泛化名被 skipped_generic 跳过时，
+        # 缺口必须在 daily_hunt.json 里明确可见（FRESH != 证据无缺口）。
         rec["reason"] = dd.get("reason", "")
         out.append(rec)
     return out

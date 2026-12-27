@@ -475,8 +475,12 @@ def compute_needs_review(records: list[dict],
 
     只有**下面任一**成立才需要人工过盘，否则空盘日直接静默归档：
       · A1 条数 ≥ 1；
-      · B 板高敏写雷达（`UNVERIFIED_WILD_AUTHZ` + 破坏性/权限/凭据写，
-        权重 ≥3）里出现远程可达项，或 B 板出现远程暴露的 MCP 高危项；
+      · B 板远程高敏复核项（M533 更名，口径未变）：
+        - `UNVERIFIED_WILD_AUTHZ` + 破坏性/权限/凭据写且权重 ≥3，远程可达；
+        - 或 B 板远程暴露的 MCP 高危项（`MCP_REMOTE_HIGH_RISK`）。
+        不设每仓上限；与报告「高敏写接口雷达」小节的展示口径不同
+        （后者仅 `UNVERIFIED_WILD_AUTHZ`、权重 >0、每仓最多
+        `RADAR_MAX_PER_REPO` 条），两边数字不要求一致，不得互相反推；
       · 本轮 `failed > 0`；
       · A 板存在 `version_verified == False`（版本证据没回填）；
       · 查重不完整（`incomplete_dedup > 0`，NVD/GitHub 限流留下的洞）。
@@ -504,7 +508,8 @@ def compute_needs_review(records: list[dict],
                 and _radar_weight(r)[0] >= 3):
             radar_b += 1
     if radar_b:
-        reasons.append(f"B板远程高敏雷达={radar_b}")
+        # M533：reason 标签与展示用雷达小节区分（门标无每仓上限，另含 MCP 高危）。
+        reasons.append(f"B板远程高敏复核项={radar_b}")
 
     failed = int(daily.get("failed") or 0)
     if failed > 0:
@@ -703,6 +708,10 @@ def _row_b(i: int, r: dict) -> str:
 #   · unit / 方法 / 路由命中高敏写操作关键词；
 #   · 每仓最多 5 条，按 (关键词权重, 命中数, r90) 降序。
 # r90 = 90 − HEAD 距今天数（0–90，越大越新），用于同权重下先看新代码。
+# M533：本节是**展示视图**，不是 compute_needs_review() 的计数明细。
+# 门标「B板远程高敏复核项」另含远程 MCP 高危、只计权重 ≥3、不设每仓上限；
+# 本节只展示 UNVERIFIED_WILD_AUTHZ 且权重 >0、每仓最多 5 条 —— 两边数字
+# 不要求一致，不得用一方的条数去反推另一方是否漏算。
 RADAR_NOISE_CODE = "UNVERIFIED_WILD_AUTHZ"
 RADAR_MAX_PER_REPO = 5
 # M518：关键词/权重移到 `config/rules_policy.yaml`（high_sens_mutating_keywords）。
@@ -762,6 +771,9 @@ def _render_radar(records: list[dict]) -> list[str]:
     lines = [
         "", "### 高敏写接口雷达（仅 `UNVERIFIED_WILD_AUTHZ`，不计入 A）", "",
         "> 只读视图：与板块 B 同源 records，不改变 A/B 分板与 `by_status` 计数。",
+        "> 口径：本节只是展示视图（`UNVERIFIED_WILD_AUTHZ`、权重 >0、每仓最多 "
+        f"{RADAR_MAX_PER_REPO} 条）；页眉「B板远程高敏复核项」门标另含远程 MCP "
+        "高危项、只计权重 ≥3，且不设每仓上限 —— 两边数字不要求一致。",
         "> 关键词权重：delete/remove/assign/grant/role/perm/admin/password/reset"
         " > upload/install/import/export > config/save/updateStatus；",
         "> `r90` = 90 − HEAD 距今天数（0–90，越大越新）；每仓最多 "
