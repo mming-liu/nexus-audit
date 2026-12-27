@@ -125,7 +125,7 @@ COUNTS = {"n": 0}
 
 # Tier 1 断言数的离线基线：任何断言被悄悄跳过（缩水）都会在收尾处判红。
 # 新增/迁移断言时同步改这个数 —— 这是有意的"改基线要留痕"。
-# 2,316 = Tier 1 实际执行数（含「失败清单为空」与「未探测」两条，不含本行自检）。
+# 2,331 = Tier 1 实际执行数（含「失败清单为空」与「未探测」两条，不含本行自检）。
 # v1.5.47 校准（+10：[368] M531 回归锁，含审核补强边界反例）。
 # M532 校准（+7：[369] Python 测试文件名降噪：4 正例 + 3 反例）。
 # M533/M534 校准（+7：[370] 雷达口径文案 + [371] tag 回填/证据缺口落盘）。
@@ -134,7 +134,9 @@ COUNTS = {"n": 0}
 # tag 失败不阻断 / 豁免收窄到纯吊销副作用 / 赋值绑定左值）。
 # M535 三审补强（+2：AST 判 return/raise 单行套；条件覆盖/lambda/日志字符串）。
 # M535 四审补强（+1：同一物理行无条件覆盖按简单语句起点判条件）。
-TIER1_OFFLINE_BASELINE = 2316
+# M536/M537 校准（+11：[373] 选仓非入口过滤 + [374] APIRouter/loopback/MCP）。
+# 复审补强（+4：真实仓误杀负例 / 依赖名严格化 / 注释 Depends / 多装饰器）。
+TIER1_OFFLINE_BASELINE = 2331
 
 
 def check(label: str, got, want) -> None:
@@ -17096,6 +17098,274 @@ check("M535：同一物理行的无条件覆盖仍杀死动态（按简单语句
       (_verdict("redir", _M535_REDIR_OVERWRITE_INLINE),
        _verdict("redir", _M535_REDIR_OVERWRITE_AFTER_BLOCK)),
       (False, False))
+
+# ================= [373] M536：选仓前置“无入口”轻量过滤 =================
+print("\n[373] M536：ZERO_ENTRY_LIB 前置轻量过滤（name/description/topics，零网络）")
+
+_M536_FILTER_CASES = [
+    ("NVIDIA/skills",
+     "Agent Skills and plugins for NVIDIA products — install into Claude Code, "
+     "Codex, and other coding agents to run Physical AI, robotics, simulation, "
+     "CUDA, and RAG workflows end to end.",
+     ["agent-skills", "agentic-ai", "ai-agents", "claude-code", "codex"]),
+    ("docker/skills",
+     "A collection of Docker skills for AI coding agents to help them build, "
+     "test, debug, and optimize containerized apps with consistent, reusable "
+     "workflows.",
+     ["agent-skills", "ai-agents", "claude-code", "codex", "docker"]),
+    ("daymade/claude-code-skills",
+     "Professional Claude Code skills marketplace featuring production-ready "
+     "skills for enhanced development workflows.",
+     []),
+    ("acme/my-dotfiles", "Personal dotfiles and shell config", []),
+    ("acme/foo-library", "A reusable library for widgets", []),
+    ("acme/cli-only-tool", "A cli-only helper", []),
+    ("acme/awesome-things", "awesome list of things", []),
+    ("langgenius/dify-plugin-sdks", "SDK for Dify plugins", []),
+]
+check("M536：skills / SDK / dotfiles / library 等无入口仓在前置阶段剔除",
+      [target_scout.is_non_entry_project(slug, desc, topics)
+       for slug, desc, topics in _M536_FILTER_CASES],
+      [True] * len(_M536_FILTER_CASES))
+
+_M536_KEEP_CASES = [
+    ("PRVTPRO/Amnezia-Web-Panel",
+     "A modern, high-performance web interface for managing AmneziaWG, "
+     "Classic WireGuard, Xray (XTLS-Reality), Telemt (Telegram MTProxy), "
+     "Cloudflare WARP, AmneziaDNS, AdGuard Home, SOCKS5, NGINX + Let's Encrypt "
+     "and exit nodes", []),
+    ("getrebuild/rebuild",
+     "最新版全面支持AI智能！通过自然语言操作业务数据，支持 Skills/工具/知识库/MCP。"
+     "高度可配置化的国产企业管理系统，零代码/低代码快速搭建WMS/MES/CRM/HRM/TMS/ERP",
+     ["akaunting", "approval-process", "crm", "enterprise", "erp"]),
+    ("kineticman/FastChannels",
+     "Self-hosted live-TV aggregator: free streaming, TV Everywhere, "
+     "subscription and custom sources in one lineup, with M3U/XMLTV output "
+     "and a web admin console.",
+     ["epg", "fast-channels", "iptv", "live-tv", "m3u", "self-hosted"]),
+    ("acme/web-skills", "skills pack for building web dashboards",
+     ["dashboard"]),
+    ("livekit/python-sdks",
+     "LiveKit real-time and server SDKs for Python",
+     ["agents", "ai", "python", "real-time", "webrtc"]),
+    ("1Panel-dev/CordysCRM",
+     "🔥 Cordys 是由飞致云匠心打造的新一代的开源 AI CRM 系统，深度融合信息化、"
+     "数字化与智能化能力，支持私有化部署，全面保障企业数据安全与主权。",
+     ["ai-crm", "cordys", "crm", "crm-skills", "crm-system", "dataease",
+      "harnee", "harness", "openclaw", "salesforce"]),
+    ("LC044/TrailSnap",
+     "TrailSnap (行影集) | AI-Powered open-source photo album for travel & "
+     "life memories.（AI赋能的开源相册工具，珍藏旅行与生活点滴）",
+     ["agent", "agent-skills", "ai", "album", "clip", "google-photos", "nas",
+      "photo", "photo-gallery", "self-hosted"]),
+    ("kaloscope/kaloscope",
+     "A local media library management tool powered by visual workflows",
+     ["anime", "bt", "danmaku", "docker", "manga", "media", "movie", "nas",
+      "novel", "python", "rss", "svelte", "torrent", "workflow"]),
+]
+check("M536：真实 Web 面板/API 仓与带 server/MCP/web 信号的仓不误滤",
+      [target_scout.is_non_entry_project(slug, desc, topics)
+       for slug, desc, topics in _M536_KEEP_CASES],
+      [False] * len(_M536_KEEP_CASES))
+
+_M536_PAYLOAD = {"items": [
+    {"full_name": "docker/skills",
+     "description": "A collection of Docker skills for AI coding agents to "
+                    "help them build, test, debug, and optimize containerized "
+                    "apps with consistent, reusable workflows.",
+     "topics": ["agent-skills", "ai-agents", "claude-code", "codex", "docker"],
+     "stargazers_count": 675, "has_issues": True,
+     "pushed_at": "2026-12-20T00:00:00Z"},
+    {"full_name": "daymade/claude-code-skills",
+     "description": "Professional Claude Code skills marketplace featuring "
+                    "production-ready skills for enhanced development "
+                    "workflows.",
+     "topics": [], "stargazers_count": 1564, "has_issues": True,
+     "pushed_at": "2026-12-20T00:00:00Z"},
+    {"full_name": "acme/foo-library", "description": "A reusable library for widgets",
+     "topics": [], "stargazers_count": 400, "has_issues": True,
+     "pushed_at": "2026-12-20T00:00:00Z"},
+    {"full_name": "getrebuild/rebuild",
+     "description": "支持 Skills/工具/知识库/MCP 的企业级 Web 低代码平台",
+     "topics": ["crm", "erp"], "stargazers_count": 1116, "has_issues": True,
+     "pushed_at": "2026-12-20T00:00:00Z"},
+    {"full_name": "PRVTPRO/Amnezia-Web-Panel",
+     "description": "A modern, high-performance web interface for managing "
+                    "AmneziaWG and exit nodes",
+     "topics": [], "stargazers_count": 577, "has_issues": True,
+     "pushed_at": "2026-12-20T00:00:00Z"},
+    {"full_name": "kineticman/FastChannels",
+     "description": "Self-hosted live-TV aggregator with a web admin console.",
+     "topics": ["iptv", "self-hosted"], "stargazers_count": 158,
+     "has_issues": True, "pushed_at": "2026-12-20T00:00:00Z"},
+]}
+_M536_ITEMS, _, _M536_TOOL = target_scout._parse_search(
+    _M536_PAYLOAD, "python")
+check("M536：_parse_search 前置过滤无入口仓并计入 dropped_tool",
+      ([x["slug"] for x in _M536_ITEMS], _M536_TOOL),
+      (["getrebuild/rebuild", "PRVTPRO/Amnezia-Web-Panel",
+        "kineticman/FastChannels"], 3))
+
+_M536_HDR = daily_hunt._header(
+    [], {"source": "github_search", "dropped_tool": 3}, days=14,
+    languages=["python"], evicted=[],
+    summary={"total": 0, "board_a": 0, "board_b": 0}, blocked=0)
+check("M536：报告头披露侦察预筛剔除数",
+      "侦察预筛剔除：3 个" in _M536_HDR, True)
+
+# ================= [374] M537：APIRouter 鉴权 / loopback memo / MCP 分级 =================
+print("\n[374] M537：APIRouter(dependencies) / 仓级 loopback memo / stdio MCP regex_dos")
+
+_M537_ROUTER_DIR = Path(_ws_mkdtemp("m537_router_"))
+(_M537_ROUTER_DIR / "api.py").write_text(
+    "from fastapi import APIRouter, Depends\n"
+    "router = APIRouter(prefix=\"/api\", "
+    "dependencies=[Depends(get_current_user)])\n"
+    "\n"
+    "@router.get(\"/secret\")\n"
+    "def secret():\n"
+    "    return {}\n", encoding="utf-8")
+_M537_ROUTER_GUARD = wild_noise.classify(
+    {"category": "authz", "unit": "secret", "file": "api.py"},
+    _M537_ROUTER_DIR)
+check("M537：APIRouter(dependencies=[Depends(auth)]) 路由级鉴权 → 拦截",
+      (_M537_ROUTER_GUARD.get("blocked"), _M537_ROUTER_GUARD.get("code")),
+      (True, wild_noise.AUTHZ_CLASS_OR_BASE_GUARD))
+
+(_M537_ROUTER_DIR / "dbapi.py").write_text(
+    "from fastapi import APIRouter, Depends\n"
+    "router = APIRouter(dependencies=[Depends(get_db), "
+    "Depends(get_db_session)])\n"
+    "\n"
+    "@router.get(\"/items\")\n"
+    "def items():\n"
+    "    return []\n", encoding="utf-8")
+check("M537：APIRouter 的非鉴权 Depends(get_db/get_db_session) 不算守卫（防放宽）",
+      wild_noise.classify(
+          {"category": "authz", "unit": "items", "file": "dbapi.py"},
+          _M537_ROUTER_DIR).get("blocked"), False)
+
+_M537_AUTH_DEP_NAMES = ("auth", "get_current_user", "get_current_active_user",
+                        "get_current_admin", "require_permission",
+                        "verify_token", "get_oauth2_user", "oauth2_scheme")
+_M537_NON_AUTH_DEP_NAMES = ("get_db", "get_db_session", "get_session",
+                            "get_user_agent", "get_current_time",
+                            "get_session_data")
+check("M537：鉴权依赖名用强词/对象组合而非泛子串（正反例）",
+      ([wild_noise._py_auth_dep_name(x) for x in _M537_AUTH_DEP_NAMES],
+       [wild_noise._py_auth_dep_name(x) for x in _M537_NON_AUTH_DEP_NAMES]),
+      ([True] * len(_M537_AUTH_DEP_NAMES),
+       [False] * len(_M537_NON_AUTH_DEP_NAMES)))
+
+_M537_LOOSE_SRC = (
+    "from fastapi import APIRouter, Depends\n"
+    "def get_session():\n    ...\n"
+    "router = APIRouter(dependencies=[Depends(get_session), "
+    "Depends(get_user_agent), Depends(get_current_time)])\n"
+    "\n"
+    "@router.get(\"/items\")\n"
+    "def items():\n"
+    "    return []\n")
+(_M537_ROUTER_DIR / "looseapi.py").write_text(_M537_LOOSE_SRC, encoding="utf-8")
+check("M537：get_session/get_user_agent/get_current_time 不算 APIRouter 鉴权",
+      (wild_noise._py_router_guard_vars(_M537_LOOSE_SRC),
+       wild_noise.classify(
+           {"category": "authz", "unit": "items", "file": "looseapi.py"},
+           _M537_ROUTER_DIR).get("blocked")),
+      (set(), False))
+
+_M537_COMMENT_SRC = (
+    "from fastapi import APIRouter, Depends\n"
+    "router = APIRouter(dependencies=[\n"
+    "    Depends(get_db),\n"
+    "    # Depends(get_current_user),\n"
+    "])\n"
+    "\n"
+    "@router.get(\"/items\")\n"
+    "def items():\n"
+    "    return []\n")
+(_M537_ROUTER_DIR / "commentapi.py").write_text(
+    _M537_COMMENT_SRC, encoding="utf-8")
+check("M537：注释里的 Depends(get_current_user) 不算 router 鉴权（AST 忽略）",
+      (wild_noise._py_router_guard_vars(_M537_COMMENT_SRC),
+       wild_noise.classify(
+           {"category": "authz", "unit": "items", "file": "commentapi.py"},
+           _M537_ROUTER_DIR).get("blocked")),
+      (set(), False))
+
+_M537_MULTI_DEC = (
+    "from fastapi import APIRouter, Depends\n"
+    "router = APIRouter(dependencies=[Depends(get_current_user)])\n"
+    "\n"
+    "@router.get(\"/items\")\n"
+    "@limiter.limit(\"5/minute\")\n"
+    "async def items():\n"
+    "    return []\n")
+(_M537_ROUTER_DIR / "multidec.py").write_text(_M537_MULTI_DEC, encoding="utf-8")
+_M537_MULTI_CLS = wild_noise.classify(
+    {"category": "authz", "unit": "items", "file": "multidec.py"},
+    _M537_ROUTER_DIR)
+check("M537：多个装饰器时仍识别外层 @router 守卫（完整 decorator_list）",
+      (_M537_MULTI_CLS.get("blocked"), _M537_MULTI_CLS.get("code")),
+      (True, wild_noise.AUTHZ_CLASS_OR_BASE_GUARD))
+
+(_M537_ROUTER_DIR / "mixed.py").write_text(
+    "from fastapi import APIRouter, Depends\n"
+    "auth_router = APIRouter(dependencies=[Depends(require_permission)])\n"
+    "open_router = APIRouter()\n"
+    "\n"
+    "@open_router.get(\"/open\")\n"
+    "def open_view():\n"
+    "    return {}\n", encoding="utf-8")
+check("M537：同文件另一条无守卫 router 的入口不被带偏（router 绑定）",
+      wild_noise.classify(
+          {"category": "authz", "unit": "open_view", "file": "mixed.py"},
+          _M537_ROUTER_DIR).get("blocked"), False)
+
+_M537_MEMO_DIR = Path(_ws_mkdtemp("m537_memo_"))
+(_M537_MEMO_DIR / "server.py").write_text(
+    "import uvicorn\nuvicorn.run(app, host='127.0.0.1', port=1)\n",
+    encoding="utf-8")
+wild_noise._REPO_LOOPBACK_MEMO.clear()
+_M537_ORIG_HOM = wild_noise._has_orchestration_manifests
+_M537_MEMO_CALLS: list[str] = []
+
+
+def _m537_count_hom(root):
+    _M537_MEMO_CALLS.append(str(root))
+    return _M537_ORIG_HOM(root)
+
+
+with _mock395.patch.object(wild_noise, "_has_orchestration_manifests",
+                           side_effect=_m537_count_hom):
+    _M537_LOOP1 = wild_noise._repo_loopback_only(_M537_MEMO_DIR)
+    _M537_LOOP2 = wild_noise._repo_loopback_only(_M537_MEMO_DIR)
+    _M537_LOOP3 = wild_noise._repo_loopback_only(_M537_MEMO_DIR)
+check("M537：仓级 loopback 按 repo_root memoize（多次调用只扫一次盘）",
+      (_M537_LOOP1[0], _M537_LOOP2 == _M537_LOOP1,
+       _M537_LOOP3 == _M537_LOOP1, len(_M537_MEMO_CALLS)),
+      (True, True, True, 1))
+
+check("M537：stdio MCP 的 regex_dos → LOCAL_MCP_STDIO_ONLY",
+      (lambda r: (r.get("blocked"), r.get("code")))(
+          wild_noise.classify(
+              {"category": "regex_dos", "unit": "query_records",
+               "file": "server.py", "entry_kind": "mcp_tool"}, _M515_STDIO)),
+      (True, wild_noise.LOCAL_MCP_STDIO_ONLY))
+_M537_STDIO_SINK = Path(_ws_mkdtemp("m537_stdio_sink_"))
+(_M537_STDIO_SINK / "server.py").write_text(
+    "import os\nfrom fastmcp import FastMCP\nmcp = FastMCP('demo')\n"
+    "@mcp.tool()\ndef run_cmd(cmd: str):\n    return os.system(cmd)\n"
+    "mcp.run(transport='stdio')\n", encoding="utf-8")
+check("M537：stdio MCP 的高危 cmdi 仍不压 B（保留 A 板）",
+      wild_noise.classify(
+          {"category": "cmdi", "unit": "run_cmd", "file": "server.py",
+           "entry_kind": "mcp_tool"}, _M537_STDIO_SINK).get("blocked"), False)
+check("M537：远程 SSE MCP 的 regex_dos 不被 stdio 规则拦截",
+      wild_noise.classify(
+          {"category": "regex_dos", "unit": "query_records",
+           "file": "server.py", "entry_kind": "mcp_tool"},
+          _M515_REMOTE).get("blocked"), False)
 
 check("M148：失败清单为空", len(FAILS), 0)
 

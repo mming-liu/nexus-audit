@@ -619,6 +619,33 @@ def is_tool_lib(slug: str, description: str = "",
                 and _COMPONENT_DESC_RE.search(description or ""))
 
 
+# M536：候选阶段的前置“无入口”轻量过滤 —— 只用 Search 已返回的 name /
+# description / topics，零额外网络请求。**非入口词只查仓库名**（结构性包名），
+# description/topics 只用于“服务端信号救回”：crm-skills/agent-skills 是业务
+# 仓的 topic，media library 是业务描述，不能据此丢真实应用（CordysCRM /
+# TrailSnap / kaloscope 实盘反例）。必须“名称命中非入口词 且 无服务端特征”
+# 才丢：rebuild 的描述带 MCP、Amnezia-Web-Panel / FastChannels 是 Web 面板，
+# 这些都保留（误杀真面板比漏掉一个库代价大）。
+_NON_ENTRY_HINT_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:skills?|skill[-_ ]?packs?|skill[-_ ]?packages?|"
+    r"awesome|tutorials?|benchmarks?|dotfiles?|cli[-_ ]?only|"
+    r"libraries|library|sdks?)(?:$|[^a-z0-9])", re.I)
+_SERVER_SIGNAL_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:servers?|apis?|web|panels?|dashboards?|consoles?|"
+    r"mcp|gateways?)(?:$|[^a-z0-9])", re.I)
+
+
+def is_non_entry_project(slug: str, description: str = "",
+                         topics: list[str] | tuple[str, ...] = ()) -> bool:
+    """M536：是否明显无 Web/API 入口的 skills/SDK/library/dotfiles 仓。"""
+    name = str(slug or "").split("/")[-1]
+    if not _NON_ENTRY_HINT_RE.search(name):
+        return False
+    text = " ".join([name, str(description or ""),
+                     " ".join(str(t) for t in (topics or []))])
+    return not _SERVER_SIGNAL_RE.search(text)
+
+
 def next_qualifier(language: str, day_index: int) -> str:
     """按天轮询该语言的业务限定词（同一天结果稳定，逐日轮换）。"""
     qs = BUSINESS_QUALIFIERS.get(str(language).lower()) or ()
@@ -802,6 +829,9 @@ def _parse_search(payload: dict, language: str,
             dropped += 1
             continue
         if is_tool_lib(slug, desc, topics):
+            dropped_tool += 1
+            continue
+        if is_non_entry_project(slug, desc, topics):
             dropped_tool += 1
             continue
         # M500：归档仓 / 明显镜像仓在建候选时就丢弃（0 网络成本）。

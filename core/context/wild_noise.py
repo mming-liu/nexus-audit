@@ -33,6 +33,7 @@ M307 追加：
 """
 from __future__ import annotations
 
+import ast
 import re
 from pathlib import Path
 
@@ -475,17 +476,150 @@ def _repo_has_global_auth_filter(repo_root: Path) -> bool:
     return False
 
 
+_PY_AUTH_DEP_STRONG = frozenset({
+    "auth", "authenticate", "authenticated", "authentication", "authorization",
+    "authorize", "authorized", "token", "jwt", "permission", "permissions",
+    "perm", "role", "roles", "principal", "admin", "admins", "login",
+    "superuser", "superusers", "oauth", "oauth2", "sso", "bearer", "security",
+    "rbac", "acl",
+})
+_PY_AUTH_DEP_ACTIONS = frozenset({
+    "require", "check", "verify", "ensure", "validate", "guard", "enforce",
+})
+_PY_AUTH_DEP_OBJECTS = frozenset({
+    "user", "users", "account", "member", "session", "principal", "admin",
+    "superuser",
+})
+_PY_AUTH_DEP_CONTEXT = frozenset({
+    "current", "active", "logged", "loggedin", "authenticated", "optional",
+})
+
+
+def _py_auth_dep_name(name: str) -> bool:
+    """M537：明确的鉴权依赖名；不做 user/session/current 泛子串匹配。
+
+    `get_session` / `get_db_session` / `get_user_agent` / `get_current_time`
+    都不算。强词（auth/token/permission/role/admin/…）直接算；
+    require|check|verify|ensure|guard + 鉴权对象，或
+    current|active|logged_in|optional + 用户对象才算（先拆 snake/camelCase）。
+    """
+    raw = str(name or "").rsplit(".", 1)[-1]
+    raw = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", raw)
+    tokens = {t for t in re.split(r"[^a-zA-Z0-9]+", raw.lower()) if t}
+    if tokens & _PY_AUTH_DEP_STRONG:
+        return True
+    if ((tokens & _PY_AUTH_DEP_ACTIONS)
+            and (tokens & (_PY_AUTH_DEP_OBJECTS
+                           | {"auth", "login", "token", "permission", "role",
+                              "jwt"}))):
+        return True
+    if (tokens & _PY_AUTH_DEP_CONTEXT) and (tokens & _PY_AUTH_DEP_OBJECTS):
+        return True
+    return False
+
+
+def _py_ast(source: str):
+    """M537：整文件 AST；语法不完整就返回 None（router 新规则不猜）。"""
+    try:
+        return ast.parse(source or "")
+    except (SyntaxError, ValueError):
+        return None
+
+
+def _py_router_guard_vars(source: str) -> set[str]:
+    """M537：AST 解析同文件 `router = APIRouter(dependencies=[Depends(...)])`。
+
+    注释/字符串里的 Depends 不算；依赖名走 `_py_auth_dep_name` 的严格白名单。
+    """
+    tree = _py_ast(source)
+    if tree is None:
+        return set()
+    out: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            targets, value = node.targets, node.value
+        elif isinstance(node, ast.AnnAssign):
+            targets, value = [node.target], node.value
+        else:
+            continue
+        if not isinstance(value, ast.Call):
+            continue
+        f = value.func
+        if not ((isinstance(f, ast.Name) and f.id == "APIRouter")
+                or (isinstance(f, ast.Attribute) and f.attr == "APIRouter")):
+            continue
+        dep = next((kw for kw in value.keywords
+                    if kw.arg == "dependencies"), None)
+        if dep is None or not isinstance(dep.value,
+                                         (ast.List, ast.Tuple, ast.Set)):
+            continue
+        guarded = False
+        for elt in dep.value.elts:
+            if not isinstance(elt, ast.Call):
+                continue
+            ef = elt.func
+            if not ((isinstance(ef, ast.Name) and ef.id == "Depends")
+                    or (isinstance(ef, ast.Attribute) and ef.attr == "Depends")):
+                continue
+            if not elt.args:
+                continue
+            arg = elt.args[0]
+            if isinstance(arg, ast.Name):
+                depname = arg.id
+            elif isinstance(arg, ast.Attribute):
+                depname = arg.attr
+            else:
+                depname = ast.unparse(arg)
+            if _py_auth_dep_name(depname):
+                guarded = True
+                break
+        if guarded:
+            for t in targets:
+                if isinstance(t, ast.Name):
+                    out.add(t.id)
+    return out
+
+
+def _py_router_decorated_with_guard(source: str, handler: str,
+                                    guard_vars: set[str]) -> bool:
+    """M537：handler 的**完整** decorator_list 中是否有 `@<guarded_router>.x`。"""
+    tree = _py_ast(source)
+    if tree is None or not handler:
+        return False
+    for node in ast.walk(tree):
+        if not (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.name == handler):
+            continue
+        for dec in node.decorator_list:
+            root = dec.func if isinstance(dec, ast.Call) else dec
+            while isinstance(root, (ast.Attribute, ast.Subscript)):
+                root = root.value
+            if isinstance(root, ast.Name) and root.id in guard_vars:
+                return True
+        return False
+    return False
+
+
 def _py_authz_guard_present(source: str, body: str) -> bool:
-    """M449：FastAPI Depends(...) / WS token 鉴权 / 显式 verify_* 守卫。"""
+    """M449：FastAPI Depends(...) / WS token 鉴权 / 显式 verify_* 守卫。
+
+    M537：补路由级 `APIRouter(dependencies=[Depends(get_current_user)])`；
+    AST 只认明确鉴权依赖；只把该 guarded router 装饰的入口视为带守卫。
+    """
     for m in re.finditer(r"Depends\s*\(\s*(\w+)", body):
-        if re.search(r"(?:auth|admin|user|login|token|session|permission|"
-                     r"principal|current)", m.group(1), re.I):
+        if _py_auth_dep_name(m.group(1)):
             return True
     if re.search(r"\bget_current_\w+\s*\(", body):
         return True
     if re.search(r"\b(?:verify|require|check)_(?:auth|token|jwt|session|"
                  r"user|admin|permission|principal)\w*\s*\(", body, re.I):
         return True
+    router_guards = _py_router_guard_vars(source)
+    if router_guards:
+        dm = re.search(r"(?:async\s+)?def\s+(\w+)\s*\(", body or "")
+        if dm and _py_router_decorated_with_guard(
+                source, dm.group(1), router_guards):
+            return True
     return False
 
 
@@ -1568,8 +1702,9 @@ def classify(record: dict, repo_root: Path | None = None) -> dict:
     # M515：MCP Tool 的本地启动面。stdio / 回环启动意味着"只有宿主进程能
     # 调用这个 tool"，authz 不是远程未授权入口 —— 归 LOCAL_MCP_STDIO_ONLY，
     # 不再落到 UNVERIFIED_WILD_AUTHZ（那是"野仓裸 authz，待人工"的另一回事）。
+    _mcp_cat = str(record.get("category") or "")
     if (str(record.get("entry_kind") or "") == "mcp_tool"
-            and str(record.get("category") or "") == "authz"):
+            and _mcp_cat in ("authz", "regex_dos")):
         exposed = record.get("mcp_remote_exposed")
         evidence = str(record.get("mcp_exposure_evidence") or "")
         if exposed is None and repo_root is not None:
@@ -1578,10 +1713,13 @@ def classify(record: dict, repo_root: Path | None = None) -> dict:
             if evidence:
                 record["mcp_exposure_evidence"] = evidence
         if exposed is False:
+            _mcp_why = (
+                "authz 不是远程未授权入口" if _mcp_cat == "authz"
+                else "regex_dos 只在宿主进程内可触发，不是远程 DoS 入口")
             return {"blocked": True, "code": LOCAL_MCP_STDIO_ONLY,
                     "reason": (f"MCP 服务仅以 stdio/回环方式启动"
                                f"（{evidence or '未发现远程 transport'}），"
-                               f"无远程 HTTP 暴露，authz 不是远程未授权入口")}
+                               f"无远程 HTTP 暴露，{_mcp_why}")}
 
     # M469：开发叠加 compose 的示例凭据压 B（akb 的
     # `docker-compose.keycloak.yaml` → `# OPTIONAL local Keycloak overlay`）。

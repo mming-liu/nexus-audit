@@ -614,6 +614,13 @@ def _header(ledger: list[dict], scout: dict, *, days: int,
         f"- 证据不足未列：{incomplete_dedup} 条"
         f"（NVD 熔断 / 全网 Issue 限流，未宣称 FRESH，需人工复核）",
     ]
+    # M536：侦察阶段前置过滤（教程/工具库/SDK/skills 等无入口仓，0 网络成本）
+    # 也必须在报告头有数，否则限流后候选变少会被误读成"凭空丢仓"。
+    _dropped_tool = int(scout.get("dropped_tool") or 0)
+    if _dropped_tool:
+        lines.append(
+            f"- 侦察预筛剔除：{_dropped_tool} 个"
+            "（工具库/SDK/skills 等无入口仓，未进候选）")
     # M529：数字之外补明细 —— 页眉的 "查重不完整=N" 必须能在正文对上号。
     _dedup_detail = live_hunt_report.format_incomplete_dedup(incomplete_items)
     if incomplete_dedup > 0 and _dedup_detail:
@@ -1019,6 +1026,7 @@ def run(*, languages=("java", "python", "solidity"), days: int = 14,
         "meta_degraded": int(scout.get("meta_degraded") or 0),
         "dropped_dead": int(scout.get("dropped_dead") or 0),
         "dropped_zombie": int(scout.get("dropped_zombie") or 0),
+        "dropped_tool": int(scout.get("dropped_tool") or 0),
         "evict_skipped": evict_skipped,
         "incomplete_dedup": incomplete_dedup,
         # M529：查重不完整明细（最多 20 条；报告正文只列前 5 条）。
