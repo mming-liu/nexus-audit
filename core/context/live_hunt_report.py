@@ -257,6 +257,95 @@ def _cached_tag_for(rec: dict, cache_root: Path | str | None = None) -> str:
     return ""
 
 
+def _usable_local_version(version: str) -> bool:
+    """M538：非占位的清单声明版本才可作为版本证据（0.0.0/dev/SNAPSHOT 不算）。"""
+    v = str(version or "").strip()
+    if not v or len(v) > 80 or any(c.isspace() for c in v):
+        return False
+    low = v.lower()
+    if low in ("0.0.0", "v0.0.0"):
+        return False
+    if any(x in low for x in ("snapshot", "alpha", "beta", "dev")):
+        return False
+    if any(x in v for x in ("${", "{{", "$", "{", "}", "<", ">")):
+        return False
+    return True
+
+
+def _pyproject_version(text: str) -> str:
+    """M538：首选 tomllib；缺 tomllib/解析失败时退回按节扫 version 行。"""
+    try:
+        import tomllib
+        data = tomllib.loads(text)
+        proj = data.get("project") if isinstance(data, dict) else None
+        if isinstance(proj, dict) and isinstance(proj.get("version"), str):
+            return proj["version"].strip()
+        tool = data.get("tool") if isinstance(data, dict) else None
+        poetry = tool.get("poetry") if isinstance(tool, dict) else None
+        if isinstance(poetry, dict) and isinstance(poetry.get("version"), str):
+            return poetry["version"].strip()
+    except Exception:                                             # noqa: BLE001
+        pass
+    section = ""
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            section = s.strip("[]").strip()
+            continue
+        if section in ("project", "tool.poetry"):
+            m = re.match(r"""version\s*=\s*["']([^"']+)["']""", s)
+            if m:
+                return m.group(1).strip()
+    return ""
+
+
+def detect_local_manifest_version(repo_root: Path | str) -> tuple[str, str]:
+    """M538：只读仓库根清单的声明版本，返回 (版本, 来源标)。
+
+    顺序：pyproject.toml（[project] / [tool.poetry]）→ pom.xml 的主
+    <project><version>（跳过 ${...}，不认 <parent> 版本）→ package.json 顶层
+    version。只是取证：非占位校验与 version_verified 判定由回填函数统一做。
+    """
+    root = Path(repo_root)
+    p = root / "pyproject.toml"
+    if p.is_file():
+        try:
+            text = p.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            text = ""
+        v = _pyproject_version(text) if text else ""
+        if v:
+            return v, "manifest:pyproject.toml"
+
+    p = root / "pom.xml"
+    if p.is_file():
+        try:
+            import xml.etree.ElementTree as ET
+            project = ET.parse(p).getroot()
+        except Exception:                                         # noqa: BLE001
+            project = None
+        if project is not None and str(project.tag).rsplit("}", 1)[-1] == "project":
+            for child in list(project):
+                if (isinstance(child.tag, str)
+                        and child.tag.rsplit("}", 1)[-1] == "version"):
+                    v = str(child.text or "").strip()
+                    if v and "${" not in v:
+                        return v, "manifest:pom.xml"
+                    break
+
+    p = root / "package.json"
+    if p.is_file():
+        try:
+            data = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+        except (OSError, ValueError):
+            data = None
+        if isinstance(data, dict) and isinstance(data.get("version"), str):
+            v = data["version"].strip()
+            if v:
+                return v, "manifest:package.json"
+    return "", ""
+
+
 def backfill_version_evidence(records: list[dict], *,
                               metadata_path: Path | str | None = None,
                               cache_root: Path | str | None = None,
@@ -298,6 +387,15 @@ def backfill_version_evidence(records: list[dict], *,
                     r["version_evidence"] = f"through {tag}"
                     verified = True
                     source = "cache_git_tags"
+            # M538：metadata 与 cache_git_tags 均未命中时，才用本轮扫描前从
+            # 根清单读到的声明版本兜底；占位/0.0.0/SNAPSHOT/dev 一律不算。
+            if not verified and not tag:
+                local_version = str(r.get("local_version") or "").strip()
+                local_source = str(r.get("local_version_source") or "").strip()
+                if local_source and _usable_local_version(local_version):
+                    r["version_evidence"] = f"{local_version} ({local_source})"
+                    verified = True
+                    source = local_source
         if tag:
             r["latest_release_tag"] = tag
         r["version_verified"] = bool(verified)
@@ -791,6 +889,84 @@ def _render_radar(records: list[dict]) -> list[str]:
     return lines
 
 
+# ---------------- M539：B 板常规 authz 噪音折叠（只影响展示行） ----------------
+# 同一 (repo, authz, block_code) 的常规拦截若 ≥5 条，压成一行汇总，避免
+# 一团重复 authz 把 B 板其它可交单/高危记录挤到看不见。以下内容**不折叠**：
+#   · 所有非 authz 的 B record；
+#   · 高敏写接口命中（与雷达同口径：_radar_weight > 0），这些行继续展开；
+#   · 不在白名单里的 block_code 或同组不足 5 条。
+# 只改 render_report 的 B 表行：len(b)、live_hunt_counts、daily JSON records、
+# _render_radar(b) 的输入与输出全部保持原样（对账/门标/雷达不丢记录）。
+B_FOLD_CODES = frozenset({
+    "UNVERIFIED_WILD_AUTHZ",
+    "AUTHZ_CLASS_OR_BASE_GUARD",
+    "LOCAL_LOOPBACK_ONLY",
+    "LOCAL_MCP_STDIO_ONLY",
+})
+B_FOLD_MIN = 5
+
+
+def _b_keep_expanded(r: dict) -> bool:
+    """M539：非 authz 或高敏写命中（雷达权重 >0）的 B 行始终逐条展开。"""
+    if str(r.get("category") or "").lower() != "authz":
+        return True
+    return _radar_weight(r)[0] > 0
+
+
+def _b_fold_row(i: int, repo: str, code: str,
+                members: list[dict]) -> str:
+    units: list[str] = []
+    for r in members:
+        u = str(r.get("unit") or "").strip()
+        if u and u not in units:
+            units.append(u)
+    examples = ", ".join(units[:3])
+    if len(members) > 3:
+        examples += " ..."
+    if not examples:
+        examples = "—"
+    kept = sum(1 for r in members if _b_keep_expanded(r))
+    reason = code
+    if kept:
+        reason += f"（{kept} 条高敏写命中保留展开）"
+    return (f"| {i} | {repo} | authz | 共 {len(members)} 条，示例：{examples} | "
+            f"**已折叠** | — | {reason} | — |")
+
+
+def _render_b_rows(b: list[dict]) -> list[str]:
+    """M539：渲染 B 表；仅折叠同组 ≥5 的常规 authz 噪音，其余逐条保留。"""
+    groups: dict[tuple[str, str], list[int]] = {}
+    for i, r in enumerate(b):
+        if str(r.get("category") or "").lower() != "authz":
+            continue
+        code = str(r.get("noise_code") or "")
+        if code not in B_FOLD_CODES:
+            continue
+        groups.setdefault((str(r.get("repo") or ""), code), []).append(i)
+    summaries: dict[int, tuple[str, str, list[dict]]] = {}
+    hidden: set[int] = set()
+    for (repo, code), idxs in groups.items():
+        if len(idxs) < B_FOLD_MIN:
+            continue
+        folded = [i for i in idxs if not _b_keep_expanded(b[i])]
+        if not folded:
+            continue                        # 全是高敏写命中：保持逐条展开
+        summaries[idxs[0]] = (repo, code, [b[i] for i in idxs])
+        hidden.update(folded)
+    lines: list[str] = []
+    num = 0
+    for i, r in enumerate(b):
+        if i in summaries:
+            num += 1
+            repo, code, members = summaries[i]
+            lines.append(_b_fold_row(num, repo, code, members))
+        if i in hidden:
+            continue
+        num += 1
+        lines.append(_row_b(num, r))
+    return lines
+
+
 def render_report(records: list[dict], generated_at: str | None = None,
                   header_extra: str = "",
                   with_confidence: bool = False,
@@ -849,7 +1025,7 @@ def render_report(records: list[dict], generated_at: str | None = None,
     lines += ["", "## 板块 B｜🔴 自动拦截 / 不可交单", "",
               "| # | 仓库 | 类目 | 根因 | 状态 | 命中证据 | 拦截原因 | 官方链接 |",
               "|---|---|---|---|---|---|---|---|"]
-    lines += [_row_b(i, r) for i, r in enumerate(b, 1)]
+    lines += _render_b_rows(b)
     if not b:
         lines.append("| — | — | — | — | — | — | — | — |")
     # M493：板块 B 末尾的高敏写接口雷达（只读视图，不计入 A/不改进数）。

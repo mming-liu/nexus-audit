@@ -420,6 +420,15 @@ def process_repo(slug: str, repo: Path, entry: dict | None = None, *,
         "last_new_roots": len(new),
         "exported_roots": sorted(exported | set(fresh_keys)),
     }
+    # M538：在 run() 的 finally 驱逐缓存**之前**留下本地清单版本（只读根清单；
+    # 仅作无 release tag 时的兜底证据，是否算已核验由回填函数按占位规则判定）。
+    if new:
+        local_version, local_version_source = (
+            live_hunt_report.detect_local_manifest_version(repo))
+        if local_version:
+            for rec in new:
+                rec["local_version"] = local_version
+                rec["local_version_source"] = local_version_source
     return {"records": new, "entry": upd, "skipped_unchanged": False,
             "head_sha": head_sha, "raw_roots": len(roots),
             "recent_files": len(recent),

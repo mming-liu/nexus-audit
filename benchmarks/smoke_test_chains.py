@@ -125,7 +125,7 @@ COUNTS = {"n": 0}
 
 # Tier 1 断言数的离线基线：任何断言被悄悄跳过（缩水）都会在收尾处判红。
 # 新增/迁移断言时同步改这个数 —— 这是有意的"改基线要留痕"。
-# 2,331 = Tier 1 实际执行数（含「失败清单为空」与「未探测」两条，不含本行自检）。
+# 2,342 = Tier 1 实际执行数（含「失败清单为空」与「未探测」两条，不含本行自检）。
 # v1.5.47 校准（+10：[368] M531 回归锁，含审核补强边界反例）。
 # M532 校准（+7：[369] Python 测试文件名降噪：4 正例 + 3 反例）。
 # M533/M534 校准（+7：[370] 雷达口径文案 + [371] tag 回填/证据缺口落盘）。
@@ -136,7 +136,8 @@ COUNTS = {"n": 0}
 # M535 四审补强（+1：同一物理行无条件覆盖按简单语句起点判条件）。
 # M536/M537 校准（+11：[373] 选仓非入口过滤 + [374] APIRouter/loopback/MCP）。
 # 复审补强（+4：真实仓误杀负例 / 依赖名严格化 / 注释 Depends / 多装饰器）。
-TIER1_OFFLINE_BASELINE = 2331
+# M538/M539 校准（+11：[375] 本地清单版本回填 6 条 + [376] B 板噪音折叠 5 条）。
+TIER1_OFFLINE_BASELINE = 2342
 
 
 def check(label: str, got, want) -> None:
@@ -17366,6 +17367,177 @@ check("M537：远程 SSE MCP 的 regex_dos 不被 stdio 规则拦截",
           {"category": "regex_dos", "unit": "query_records",
            "file": "server.py", "entry_kind": "mcp_tool"},
           _M515_REMOTE).get("blocked"), False)
+
+# ================= [375] M538：无 tag 时的本地清单版本回填 =================
+print("\n[375] M538：本地清单版本回填（pyproject / pom / package.json）")
+
+_M538_ROOT = Path(_ws_mkdtemp("m538_manifest_"))
+_M538_PY_PROJECT = _M538_ROOT / "pyproject_project"
+_M538_PY_PROJECT.mkdir(parents=True)
+(_M538_PY_PROJECT / "pyproject.toml").write_text(
+    '[project]\nname = "demo"\nversion = "1.2.3"\n', encoding="utf-8")
+_M538_PY_POETRY = _M538_ROOT / "pyproject_poetry"
+_M538_PY_POETRY.mkdir(parents=True)
+(_M538_PY_POETRY / "pyproject.toml").write_text(
+    '[tool.poetry]\nname = "demo"\nversion = "2.3.4"\n', encoding="utf-8")
+_M538_POM = _M538_ROOT / "pom"
+_M538_POM.mkdir(parents=True)
+(_M538_POM / "pom.xml").write_text(
+    '<?xml version="1.0" encoding="UTF-8"?>\n'
+    '<project xmlns="http://maven.apache.org/POM/4.0.0">\n'
+    '  <modelVersion>4.0.0</modelVersion>\n'
+    '  <parent><groupId>org.example</groupId><artifactId>parent</artifactId>'
+    '<version>9.9.9</version></parent>\n'
+    '  <artifactId>demo</artifactId>\n'
+    '  <version>3.4.5</version>\n'
+    '</project>\n', encoding="utf-8")
+_M538_PKG = _M538_ROOT / "package"
+_M538_PKG.mkdir(parents=True)
+(_M538_PKG / "package.json").write_text(
+    '{"name": "demo", "version": "4.5.6", '
+    '"dependencies": {"x": {"version": "9.9.9"}}}', encoding="utf-8")
+check("M538：pyproject [project]/poetry、pom 主 version、package.json 顶层 version",
+      (_lhr360.detect_local_manifest_version(_M538_PY_PROJECT),
+       _lhr360.detect_local_manifest_version(_M538_PY_POETRY),
+       _lhr360.detect_local_manifest_version(_M538_POM),
+       _lhr360.detect_local_manifest_version(_M538_PKG)),
+      (("1.2.3", "manifest:pyproject.toml"),
+       ("2.3.4", "manifest:pyproject.toml"),
+       ("3.4.5", "manifest:pom.xml"),
+       ("4.5.6", "manifest:package.json")))
+
+_M538_POM_PH = _M538_ROOT / "pom_placeholder"
+_M538_POM_PH.mkdir(parents=True)
+(_M538_POM_PH / "pom.xml").write_text(
+    '<project><parent><version>9.9.9</version></parent>'
+    '<artifactId>demo</artifactId><version>${project.version}</version></project>',
+    encoding="utf-8")
+_M538_BAD_VERSIONS = ("", "0.0.0", "0.0.0-dev", "1.0-SNAPSHOT",
+                      "2.0.0-alpha.1", "2.0.0-beta", "${project.version}")
+check("M538：${project.version} 被跳过；0.0.0/dev/SNAPSHOT/alpha/beta 占位不算",
+      (_lhr360.detect_local_manifest_version(_M538_POM_PH),
+       [_lhr360._usable_local_version(v) for v in _M538_BAD_VERSIONS],
+       [_lhr360._usable_local_version(v) for v in ("1.2.3", "v2.0.0")]),
+      (("", ""), [False] * len(_M538_BAD_VERSIONS), [True, True]))
+
+_M538_OK = _m495_rec(local_version="1.2.3",
+                     local_version_source="manifest:pyproject.toml")
+_M538_OK_STATS = _lhr360.backfill_version_evidence(
+    [_M538_OK], metadata_path=_M538_ROOT / "no_meta.json",
+    cache_root=_M538_ROOT / "no_cache", probe_cache=False)
+check("M538：无 tag 时非占位本地清单版本回填 version_verified=true",
+      (_M538_OK.get("version_verified"), _M538_OK.get("version_source"),
+       _M538_OK.get("version_evidence"), _M538_OK_STATS.get("verified")),
+      (True, "manifest:pyproject.toml",
+       "1.2.3 (manifest:pyproject.toml)", 1))
+
+_M538_BAD_RESULTS = []
+for _i, _v in enumerate(("0.0.0", "0.0.0-dev", "1.0-SNAPSHOT",
+                         "${project.version}")):
+    _r538 = _m495_rec(slug=f"acme/m538bad{_i}", local_version=_v,
+                      local_version_source="manifest:pom.xml")
+    _st538 = _lhr360.backfill_version_evidence(
+        [_r538], metadata_path=_M538_ROOT / "no_meta.json",
+        cache_root=_M538_ROOT / "no_cache", probe_cache=False)
+    _M538_BAD_RESULTS.append(
+        (_r538.get("version_verified"), _r538.get("version_source"),
+         _st538.get("unverified"), len(_st538.get("blocked") or [])))
+check("M538：占位/0.0.0/snapshot/dev 的 local_version 保持 BLOCKER（fail-closed）",
+      _M538_BAD_RESULTS, [(False, "unknown", 1, 1)] * 4)
+
+_M538_PREF = _m495_rec(local_version="1.2.3",
+                       local_version_source="manifest:pyproject.toml")
+_lhr360.backfill_version_evidence([_M538_PREF], metadata_path=_M495_META)
+check("M538：已有 tag/metadata 证据优先，不被本地清单版本降级",
+      (_M538_PREF.get("version_evidence"), _M538_PREF.get("version_source"),
+       _M538_PREF.get("version_verified")),
+      ("through v2.3.4", "metadata_cache", True))
+
+(_M514_REPO / "pyproject.toml").write_text(
+    '[project]\nname = "m538demo"\nversion = "7.8.9"\n', encoding="utf-8")
+_M538_PROC = daily_hunt.process_repo(
+    "acme/m538-local", _M514_REPO, {}, dedup_online=False, max_roots=1,
+    dedup_fn=_fresh363)
+_M538_PROC_RECS = _M538_PROC.get("records") or []
+check("M538：daily_hunt.process_repo 给本轮新记录写 local_version/source（驱逐前）",
+      (len(_M538_PROC_RECS) >= 1,
+       bool(_M538_PROC_RECS) and all(
+           r.get("local_version") == "7.8.9"
+           and r.get("local_version_source") == "manifest:pyproject.toml"
+           for r in _M538_PROC_RECS)),
+      (True, True))
+
+# ================= [376] M539：B 板常规 authz 噪音折叠 =================
+print("\n[376] M539：B 板同 (repo, authz, block_code) ≥5 折叠为汇总行")
+
+
+def _m539_rec(repo, unit, *, category="authz",
+              code="UNVERIFIED_WILD_AUTHZ", routes=None, **over):
+    r = {
+        "repo": repo, "slug": f"acme/{repo}", "category": category,
+        "unit": unit, "file": "api.py", "line": 1, "status": "UNKNOWN",
+        "noise_code": code, "reason": f"{code} smoke",
+        "matched_ids": [], "evidence_urls": [], "routes": routes or ["/items"],
+        "head_sha": "a" * 40, "head_commit_date": "2026-12-01",
+        "head_age_days": 10.0, "max_head_age_days": 180, "stale": False,
+    }
+    r.update(over)
+    return r
+
+
+_M539_FOLD_CODES = ("UNVERIFIED_WILD_AUTHZ", "AUTHZ_CLASS_OR_BASE_GUARD",
+                    "LOCAL_LOOPBACK_ONLY", "LOCAL_MCP_STDIO_ONLY")
+_M539_RECS = []
+for _ci, _code in enumerate(_M539_FOLD_CODES):
+    for _ui in range(5):
+        _M539_RECS.append(
+            _m539_rec(f"acme/fold-{_ci}", f"unit{_ui}", code=_code))
+for _ui in range(4):
+    _M539_RECS.append(_m539_rec("acme/sensitive", f"endpoint{_ui}"))
+_M539_RECS.append(_m539_rec("acme/sensitive", "deleteUser",
+                            routes=["/admin/delete"]))
+for _ui in range(6):
+    _M539_RECS.append(_m539_rec(
+        "acme/cmd-noise", f"run{_ui}", category="cmdi",
+        code="LOCAL_LOOPBACK_ONLY"))
+for _ui in range(4):
+    _M539_RECS.append(_m539_rec(
+        "acme/four", f"few{_ui}", code="AUTHZ_CLASS_OR_BASE_GUARD"))
+_M539_MD = _lhr360.render_report(_M539_RECS)
+_M539_B = [r for r in _M539_RECS if _lhr360._board(r) == "B"]
+_M539_RADAR = "\n".join(_lhr360._render_radar(_M539_B))
+
+check("M539：四种白名单 block_code 同组≥5 折一行汇总并隐藏明细",
+      (all(f"| acme/fold-{i} | authz | 共 5 条，示例：unit0, unit1, unit2 ... |"
+           in _M539_MD for i in range(4)),
+       all(f"| acme/fold-{i} | authz | unit3 |" not in _M539_MD
+           for i in range(4))),
+      (True, True))
+
+check("M539：高敏写命中保留展开，雷达同源输出不丢",
+      ("| acme/sensitive | authz | deleteUser |" in _M539_MD,
+       "1 条高敏写命中保留展开" in _M539_MD,
+       "| acme/sensitive | authz | endpoint3 |" not in _M539_MD,
+       "- acme/sensitive / deleteUser /" in _M539_MD,
+       _M539_RADAR in _M539_MD),
+      (True, True, True, True, True))
+
+check("M539：非 authz 的 B 记录全部保留逐条展开",
+      all(f"| acme/cmd-noise | cmdi | run{i} |" in _M539_MD
+          for i in range(6)), True)
+
+check("M539：同组不足 5 条不折叠（边界 4 条逐条展开）",
+      (all(f"| acme/four | authz | few{i} |" in _M539_MD for i in range(4)),
+       "| acme/four | authz | 共 4 条" not in _M539_MD),
+      (True, True))
+
+_M539_COUNTS = _json360.loads(
+    _M539_MD.split("<!-- live_hunt_counts: ", 1)[1].split(" -->", 1)[0])
+check("M539：折叠不改 live_hunt_counts / 对账 / 板块 B 计数",
+      (_M539_COUNTS["BOARD_B"], len(_M539_B), _M539_COUNTS["BOARD_A"],
+       f"| B（其余状态） | {len(_M539_RECS)} |" in _M539_MD,
+       f"板块 B：**{len(_M539_RECS)}**" in _M539_MD),
+      (len(_M539_RECS), len(_M539_RECS), 0, True, True))
 
 check("M148：失败清单为空", len(FAILS), 0)
 
