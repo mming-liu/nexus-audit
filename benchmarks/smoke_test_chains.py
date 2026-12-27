@@ -125,9 +125,10 @@ COUNTS = {"n": 0}
 
 # Tier 1 断言数的离线基线：任何断言被悄悄跳过（缩水）都会在收尾处判红。
 # 新增/迁移断言时同步改这个数 —— 这是有意的"改基线要留痕"。
-# 2,275 = Tier 1 实际执行数（含「失败清单为空」与「未探测」两条，不含本行自检）。
-# v1.5.46 校准（+7：[367] M529–M530 回归锁）。
-TIER1_OFFLINE_BASELINE = 2275
+# 2,292 = Tier 1 实际执行数（含「失败清单为空」与「未探测」两条，不含本行自检）。
+# v1.5.47 校准（+10：[368] M531 回归锁，含审核补强边界反例）。
+# M532 校准（+7：[369] Python 测试文件名降噪：4 正例 + 3 反例）。
+TIER1_OFFLINE_BASELINE = 2292
 
 
 def check(label: str, got, want) -> None:
@@ -16536,6 +16537,165 @@ check("M529：incomplete_dedup=0 时不打印明细块",
           [], {}, days=14, languages=["java"], evicted=[],
           summary={"total": 0, "board_a": 0, "board_b": 0}, blocked=0,
           incomplete_dedup=0, incomplete_items=[]), False)
+
+# ================= [368] M531：v1.5.47 降噪回归锁 =================
+print("\n[368] M531：ModelAndView 常量跳转 / @Inside void XSS / Sa-Token 全局超管路由")
+
+_M531_REDIR_CONST = '''@Controller
+public class LoginController {
+    @GetMapping("/user/logout")
+    public ModelAndView logout(HttpServletRequest req, HttpServletResponse resp) {
+        return new ModelAndView("redirect:/user/login");
+    }
+}
+'''
+check("M531：new ModelAndView(\"redirect:/user/login\") 常量跳转 → redir False",
+      verdict("redir", _M531_REDIR_CONST), False)
+_M531_REDIR_DYN = '''@Controller
+public class LoginController {
+    @GetMapping("/user/go")
+    public ModelAndView go(@RequestParam String next) {
+        return new ModelAndView("redirect:" + next);
+    }
+}
+'''
+check("M531：new ModelAndView(\"redirect:\" + next) 外部入参 → redir True（防放宽）",
+      verdict("redir", _M531_REDIR_DYN), True)
+
+_M531_INSIDE_VOID = '''@RestController
+public class SkuController {
+    @Inside
+    @PostMapping("/sku/allocated")
+    public void addAllocatedStock(@RequestBody String payload) {
+        skuService.saveAllocated(payload);
+    }
+}
+'''
+check("M531：@Inside + void 无响应流写入 → xss False",
+      verdict("xss", _M531_INSIDE_VOID), False)
+_M531_INSIDE_WRITER = '''@RestController
+public class SkuController {
+    @Inside
+    @GetMapping("/sku/echo")
+    public void echo(HttpServletRequest request, HttpServletResponse response) throws Exception {
+        String bar = request.getParameter("msg");
+        response.getWriter().write(bar);
+    }
+}
+'''
+check("M531：@Inside + void 含 getWriter 写回 → xss True（防放宽）",
+      verdict("xss", _M531_INSIDE_WRITER), True)
+
+_M531_SATOKEN_CFG = '''@Configuration
+public class GlobalConfigure implements WebMvcConfigurer {
+    private static final String[] SUPER_PERMISSION_PATH_ARR = new String[]{
+        "/sys/user/**",
+        "/sys/role/**"
+    };
+    public void addInterceptors(InterceptorRegistry registry) {
+        SaRouter.match(SUPER_PERMISSION_PATH_ARR).check(r -> StpUtil.checkRole("superAdmin"));
+        SaRouter.match("/admin/panel/**").checkRole("superAdmin");
+    }
+}
+'''
+_M531_SA_REPO = Path(_ws_mkdtemp("smoke_m531_satoken_"))
+(_M531_SA_REPO / "GlobalConfigure.java").write_text(_M531_SATOKEN_CFG, encoding="utf-8")
+(_M531_SA_REPO / "SysUserController.java").write_text(
+    "package x;\n@RestController\n@RequestMapping(\"/sys/user\")\n"
+    "public class SysUserController {\n"
+    "  @PostMapping(\"/add\")\n"
+    "  public Object add() { return null; }\n}\n", encoding="utf-8")
+(_M531_SA_REPO / "AdminPanelController.java").write_text(
+    "package x;\n@RestController\n@RequestMapping(\"/admin/panel\")\n"
+    "public class AdminPanelController {\n"
+    "  @PostMapping(\"/save\")\n"
+    "  public Object save() { return null; }\n}\n", encoding="utf-8")
+(_M531_SA_REPO / "OpenController.java").write_text(
+    "package x;\n@RestController\n@RequestMapping(\"/api/open\")\n"
+    "public class OpenController {\n"
+    "  @PostMapping(\"/submit\")\n"
+    "  public Object submit() { return null; }\n}\n", encoding="utf-8")
+check("M531：Sa-Token SUPER_PERMISSION_PATH_ARR 超管拦截 → AUTHZ_CLASS_OR_BASE_GUARD",
+      wild_noise.classify({"category": "authz",
+                           "unit": "SysUserController.add",
+                           "file": "SysUserController.java"},
+                          _M531_SA_REPO)["code"],
+      "AUTHZ_CLASS_OR_BASE_GUARD")
+check("M531：Sa-Token SaRouter.match(...).checkRole(superAdmin) → AUTHZ_CLASS_OR_BASE_GUARD",
+      wild_noise.classify({"category": "authz",
+                           "unit": "AdminPanelController.save",
+                           "file": "AdminPanelController.java"},
+                          _M531_SA_REPO)["code"],
+      "AUTHZ_CLASS_OR_BASE_GUARD")
+check("M531：Sa-Token 未命中的普通路径不降噪（防放宽）",
+      wild_noise.classify({"category": "authz",
+                           "unit": "OpenController.submit",
+                           "file": "OpenController.java"},
+                          _M531_SA_REPO)["blocked"], False)
+
+# M531 审核补强反例：@Inside 注释/字符串/跨文件证据污染、Sa-Token EXCLUDE/注释/notMatch
+_M531_INSIDE_POLLUTED = (
+    '''@RestController
+public class PubController {
+    // @Inside
+    @PostMapping("/pub/save")
+    public void save(HttpServletRequest req) {
+        String tag = "@Inside";
+        String bar = req.getParameter("x");
+        req.getSession().setAttribute("k", bar);
+    }
+}
+''' + "\n" + block + "\n@Inside\npublic void helper() {}\n")
+check("M531：注释或跨文件证据里的 @Inside 不触发 xss 早退（防污染）",
+      verdict("xss", _M531_INSIDE_POLLUTED), True)
+_M531_SA_EDGE_REPO = Path(_ws_mkdtemp("smoke_m531_sa_edge_"))
+(_M531_SA_EDGE_REPO / "GlobalConfigure.java").write_text(
+    "@Configuration\npublic class GlobalConfigure {\n"
+    "  private static final String[] SUPER_PERMISSION_PATH_EXCLUDE = {\"/pub/excl/**\"};\n"
+    "  private static final String[] SUPER_PERMISSION_PATH_ARR = {\n"
+    "    // \"/pub/commented/**\"\n"
+    "    \"/sys/only/**\"\n  };\n"
+    "  void cfg() {\n"
+    "    SaRouter.match(\"/admin/notmatch/**\").notMatch(\"/admin/notmatch/open\").checkRole(\"superAdmin\");\n"
+    "  }\n}\n", encoding="utf-8")
+(_M531_SA_EDGE_REPO / "PubExclController.java").write_text(
+    "package x;\n@RestController\n@RequestMapping(\"/pub/excl\")\n"
+    "public class PubExclController {\n  @PostMapping(\"/a\")\n  public Object a() { return null; }\n}\n",
+    encoding="utf-8")
+(_M531_SA_EDGE_REPO / "NotMatchController.java").write_text(
+    "package x;\n@RestController\n@RequestMapping(\"/admin/notmatch\")\n"
+    "public class NotMatchController {\n  @PostMapping(\"/open\")\n  public Object open() { return null; }\n}\n",
+    encoding="utf-8")
+check("M531：Sa-Token EXCLUDE 后缀数组与注释行不误降噪（防放宽）",
+      wild_noise.classify({"category": "authz",
+                           "unit": "PubExclController.a",
+                           "file": "PubExclController.java"},
+                          _M531_SA_EDGE_REPO)["blocked"], False)
+check("M531：Sa-Token 含 notMatch 链不误降噪（防放宽）",
+      wild_noise.classify({"category": "authz",
+                           "unit": "NotMatchController.open",
+                           "file": "NotMatchController.java"},
+                          _M531_SA_EDGE_REPO)["blocked"], False)
+
+# ================= [369] M532：Python 测试文件名 → TEST_FIXTURE_ONLY =================
+print("\n[369] M532：Python 测试文件名降噪（test_*.py / *_test.py）")
+
+for _m532_file in ("test_foo.py",
+                   "pkg/sub/test_bar.py",
+                   ".github/skills/x/test_skill.py",
+                   "pkg/bar_test.py"):
+    check(f"M532：Python 测试文件 {_m532_file} → TEST_FIXTURE_ONLY",
+          wild_noise.classify({"category": "xss", "unit": "handler.view",
+                               "file": _m532_file}).get("code"),
+          wild_noise.TEST_FIXTURE_ONLY)
+
+for _m532_file in ("app/contest_service.py",
+                   "app/attestation.py",
+                   "app/latest_handler.py"):
+    check(f"M532：业务文件 {_m532_file} 不被测试文件名模式误杀",
+          wild_noise.classify({"category": "xss", "unit": "handler.view",
+                               "file": _m532_file}).get("blocked"),
+          False)
 
 check("M148：失败清单为空", len(FAILS), 0)
 

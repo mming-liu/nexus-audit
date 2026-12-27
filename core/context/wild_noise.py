@@ -262,11 +262,34 @@ _JAVA_SEC_ADMIN_RULE_RE = re.compile(
 _JAVA_MAPPING_RE = re.compile(
     r"@(?:RequestMapping|GetMapping|PostMapping|PutMapping|DeleteMapping|"
     r"PatchMapping)\s*\(\s*(?:(?:value|path)\s*=\s*)?\{?\s*\"([^\"]*)\"")
+_JAVA_COMMENT_OR_STR_RE = re.compile(
+    r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|//[^\n]*|/\*.*?\*/",
+    re.S)
+
+
+def _strip_java_comments(text: str) -> str:
+    """剥离 Java 行/块注释，保留字符串字面量原样（避免误伤 URL/路径字符串）。"""
+    return _JAVA_COMMENT_OR_STR_RE.sub(
+        lambda m: m.group(0) if m.group(0)[0] in ('"', "'") else " ", text)
+
+
+_JAVA_SATOKEN_ADMIN_ARR_RE = re.compile(
+    r"((?:SUPER_PERMISSION|ADMIN_PERMISSION|SUPER_ADMIN)_PATH\w*)\s*=\s*"
+    r"(?:new\s+String\s*\[\s*\]\s*)?\{([^}]*)\}",
+    re.S)
+_JAVA_SATOKEN_EXCLUDE_NAME_RE = re.compile(
+    r"(?:EXCLUDE|WHITE|IGNORE|ANON|PUBLIC)", re.I)
+_JAVA_SATOKEN_ROUTER_ADMIN_RE = re.compile(
+    r"SaRouter\s*\.\s*match\s*\(([^)]*)\)(?:(?!\.notMatch\b)[^{;]){0,200}"
+    r"(?:checkRole(?:Or|And)?|hasRole(?:Or|And)?)\s*\(\s*\"([^\"]*(?:admin|super)[^\"]*)\"",
+    re.I | re.S)
+_JAVA_SATOKEN_NON_SUPER_ROLE_RE = re.compile(
+    r"(?:non[_-]?admin|dept[_-]?admin)", re.I)
 _ADMIN_PREFIX_MEMO: dict[str, list[str]] = {}
 
 
 def _repo_admin_url_prefixes(repo_root: Path | None) -> list[str]:
-    """仓内 SecurityConfig 里挂了 ADMIN 角色的 URL 前缀（M488）。"""
+    """仓内 SecurityConfig / Sa-Token 全局配置里挂了 ADMIN/超管角色的 URL 前缀（M488/M531）。"""
     if repo_root is None:
         return []
     root = Path(repo_root)
@@ -274,23 +297,42 @@ def _repo_admin_url_prefixes(repo_root: Path | None) -> list[str]:
     if key in _ADMIN_PREFIX_MEMO:
         return _ADMIN_PREFIX_MEMO[key]
     out: list[str] = []
-    scanned = 0
+    # 优先扫描 *Config* / *Security* / *Interceptor* 文件，避免大仓超过扫描上限漏掉全局配置
+    java_files: list[Path] = []
     for p in root.rglob("*.java"):
         if any(part in _SCAN_SKIP_DIRS for part in p.parts):
             continue
-        scanned += 1
-        if scanned > 800:
-            break
+        java_files.append(p)
+    java_files.sort(key=lambda p: (
+        0 if any(k in p.name.lower() for k in (
+            "security", "config", "satoken", "auth", "interceptor")) else 1,
+        len(p.parts),
+        str(p),
+    ))
+    for p in java_files[:800]:
         try:
-            text = p.read_text(encoding="utf-8", errors="ignore")
+            raw_text = p.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
-        if "requestMatchers" not in text:
+        if not any(tok in raw_text for tok in (
+                "requestMatchers", "SaRouter", "SaToken", "StpUtil")):
             continue
-        for m in _JAVA_SEC_ADMIN_RULE_RE.finditer(text):
-            if "ADMIN" not in m.group(2).upper():
-                continue
-            out.extend(re.findall(r"\"([^\"]+)\"", m.group(1)))
+        text = _strip_java_comments(raw_text)
+        if "requestMatchers" in text:
+            for m in _JAVA_SEC_ADMIN_RULE_RE.finditer(text):
+                if "ADMIN" not in m.group(2).upper():
+                    continue
+                out.extend(re.findall(r"\"([^\"]+)\"", m.group(1)))
+        # M531：Sa-Token 全局路由级超管拦截（如 Snowy GlobalConfigure.SUPER_PERMISSION_PATH_ARR）
+        if "SaRouter" in text or "SaToken" in text or "StpUtil" in text:
+            for m in _JAVA_SATOKEN_ADMIN_ARR_RE.finditer(text):
+                if _JAVA_SATOKEN_EXCLUDE_NAME_RE.search(m.group(1)):
+                    continue
+                out.extend(re.findall(r"\"([^\"]+)\"", m.group(2)))
+            for m in _JAVA_SATOKEN_ROUTER_ADMIN_RE.finditer(text):
+                if _JAVA_SATOKEN_NON_SUPER_ROLE_RE.search(m.group(2)):
+                    continue
+                out.extend(re.findall(r"\"([^\"]+)\"", m.group(1)))
     out = list(dict.fromkeys(x for x in out if x.startswith("/")))
     _ADMIN_PREFIX_MEMO[key] = out
     return out
@@ -1514,8 +1556,12 @@ def classify(record: dict, repo_root: Path | None = None) -> dict:
                 "reason": "demo/示例入口（非生产代码）"}
     # M428：测试夹具 / 集成测试后端不是生产入口（WSO2 product-apim 的
     # modules/integration/tests-common/backend-service）。
+    # M532：Python 测试文件名（pytest 默认的 test_*.py / *_test.py）也是
+    # 测试夹具；只认文件名，不按路径里的 test 子串误杀业务文件
+    # （contest_service.py / attestation.py / latest_handler.py）。
     if re.search(r"(?:^|/)(?:tests?-common|test-fixtures?|fixtures?|"
-                 r"integration-tests?)(?:/|$)", file):
+                 r"integration-tests?)(?:/|$)|(?:^|/)test_[^/]+\.py$|"
+                 r"(?:^|/)[^/]+_test\.py$", file):
         return {"blocked": True, "code": TEST_FIXTURE_ONLY,
                 "reason": "测试夹具/集成测试后端代码，不是生产入口"}
 

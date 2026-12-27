@@ -724,10 +724,15 @@ def xss_verdict(source: str) -> bool | None:
     # 插件/文件上传的落点是磁盘+DB，不是 HTML 回显面（open-wes 的
     # PluginManageController.uploadPlugin 被 2b 的 DB 串接误判成 XSS）。
     # 它的真实风险面是 unrestricted_upload / 插件加载，不是 XSS。
+    # M531：带 @Inside 微服务内部调用注解且返回 void、无响应流写入的入口
+    # （BizSpring SkuController.addAllocatedStock）同样不向浏览器输出 HTML。
+    # 仅在去注释、去跨文件证据且去字符串字面量的 body 中匹配 @Inside，防注释/证据污染。
+    _body_no_str = re.sub(r'"(?:\\.|[^"\\])*"', '""', body)
     if (_ret == "void"
             and not re.search(r"getWriter\s*\(|getOutputStream\s*\(", body)
-            and re.search(r"\bMultipartFile\b|@RequestPart\s*\(",
-                          _entry_signature(source) or body)):
+            and (re.search(r"\bMultipartFile\b|@RequestPart\s*\(",
+                           _entry_signature(source) or body)
+                 or re.search(r"@Inside\b", _body_no_str))):
         return False
 
     # 1) 反射型：有外部入参 + 有回显 + 无编码
@@ -994,7 +999,10 @@ REDIR_CONST_TARGET_RE = re.compile(
     r"(?:sendRedirect|sendError)\s*\(\s*\"[^\"]*\"\s*\)|"
     # M313：Spring 的 `new RedirectView("/", true, false)` 也是编译期常量
     # （skyeye/xxl-job 的 toLogin 被判 True 就是漏了这条）。
-    r"new\s+RedirectView\s*\(\s*\"[^\"]*\"\s*[,)]|"
+    r"new\s+(?:[\w.]*\.)?RedirectView\s*\(\s*\"[^\"]*\"\s*[,)]|"
+    # M531：Spring 的 `new ModelAndView("redirect:/user/login")` 编译期常量
+    # （rebuild LoginController.logout 无用户输入却被判 redir）。
+    r"new\s+(?:[\w.]*\.)?ModelAndView\s*\(\s*\"redirect\s*:[^\"$]{0,200}\"\s*[,)]|"
     # M320：Django 的 reverse() 目标是固定路由名，不是外部可控 URL。
     r"(?:HttpResponseRedirect|redirect)\s*\(\s*reverse\s*\(|"
     r"(?:setHeader|addHeader)\s*\(\s*\"[Ll]ocation\"\s*,\s*\"[^\"]*\"\s*\)", re.I)
