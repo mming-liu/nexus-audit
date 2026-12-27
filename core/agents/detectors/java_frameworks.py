@@ -337,6 +337,199 @@ SECRET_JWT_CTX_RE = re.compile(
     r"jwt\s*\.\s*(?:encode|decode)|Jwts\s*\.|create_?token"
     r"|config\s*\[[^\]\n]*SECRET_KEY|app\s*\.\s*secret_key", re.I)
 
+_JWT_REVOKE_DEF_RE = re.compile(
+    r"(?i)revok|black\s*list|blacklist|deny\s*list|denylist|invalidat")
+
+
+def _jwt_py_enclosing_def(source: str, pos: int) -> tuple[str, int, int] | None:
+    """M535：返回 (函数名, 起止字符偏移) —— 只按缩进切，不截固定窗口。"""
+    lines = source.splitlines(keepends=True)
+    line_idx = source.count("\n", 0, pos)
+    if line_idx >= len(lines):
+        return None
+    def_i = -1
+    name = ""
+    indent = 0
+    for i in range(line_idx, -1, -1):
+        m = re.match(r"^([ \t]*)(?:async\s+)?def\s+(\w+)\s*\(", lines[i])
+        if m:
+            def_i, name, indent = i, m.group(2), len(m.group(1))
+            break
+    if def_i < 0:
+        return None
+    end_i = len(lines)
+    for j in range(def_i + 1, len(lines)):
+        s = lines[j].strip()
+        if not s or s.startswith("#") or s.startswith("//"):
+            continue
+        ind = len(lines[j]) - len(lines[j].lstrip(" \t"))
+        if ind <= indent:
+            end_i = j
+            break
+    return (name, sum(len(x) for x in lines[:def_i]),
+            sum(len(x) for x in lines[:end_i]))
+
+
+def _jwt_revoke_ast_ok(block: str, payload_var: str) -> bool:
+    """M535：用 ast 核验整个吊销函数 —— 无 return/raise/yield，且 payload
+    只用于取 jti、jti 只用于真值守卫或写进吊销容器（真实语句边界，不靠行首）。"""
+    import ast
+    import textwrap
+
+    src = "\n".join("" if ln.lstrip().startswith("//") else ln
+                    for ln in block.splitlines())
+    try:
+        mod = ast.parse(textwrap.dedent(src))
+    except (SyntaxError, ValueError):
+        return False
+    funcs = [n for n in mod.body
+             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    if len(funcs) != 1:
+        return False
+    func = funcs[0]
+    for node in ast.walk(func):
+        if isinstance(node, (ast.Return, ast.Raise, ast.Yield,
+                             ast.YieldFrom)):
+            return False
+    parent: dict = {}
+    for node in ast.walk(func):
+        for child in ast.iter_child_nodes(node):
+            parent[child] = node
+
+    def _jti_read_value(node) -> str:
+        """若 node 是 `<payload_var>.get("jti")` / `[..]` 形态，返回 "jti"。"""
+        if isinstance(node, ast.Call) and node.args:
+            f = node.func
+            if (isinstance(f, ast.Attribute) and f.attr == "get"
+                    and isinstance(f.value, ast.Name)
+                    and f.value.id == payload_var
+                    and isinstance(node.args[0], ast.Constant)
+                    and node.args[0].value == "jti"):
+                return "jti"
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) \
+                and node.value.id == payload_var:
+            sl = node.slice
+            if isinstance(sl, ast.Constant) and sl.value == "jti":
+                return "jti"
+        return ""
+
+    def _is_jti_read(n: ast.Name) -> bool:
+        p = parent.get(n)
+        if isinstance(p, ast.Attribute) and p.attr == "get" and p.value is n:
+            call = parent.get(p)
+            return bool(isinstance(call, ast.Call) and call.func is p
+                        and call.args
+                        and isinstance(call.args[0], ast.Constant)
+                        and call.args[0].value == "jti")
+        if isinstance(p, ast.Subscript) and p.value is n:
+            sl = p.slice
+            return isinstance(sl, ast.Constant) and sl.value == "jti"
+        return False
+
+    for node in ast.walk(func):
+        if (isinstance(node, ast.Name) and node.id == payload_var
+                and isinstance(node.ctx, ast.Load) and not _is_jti_read(node)):
+            return False
+
+    jti_names: set[str] = set()
+    for node in ast.walk(func):
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+            continue
+        value = node.value
+        if value is None or not _jti_read_value(value):
+            continue
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        for t in targets:
+            if isinstance(t, ast.Name):
+                jti_names.add(t.id)
+    if not jti_names:
+        return False
+
+    _HINTS = ("revok", "blacklist", "black_list", "denylist", "deny_list")
+
+    def _revoked_ref(node) -> bool:
+        text = ast.unparse(node).lower()
+        return any(h in text for h in _HINTS)
+
+    def _uses_jti(node) -> bool:
+        return any(isinstance(n, ast.Name) and n.id in jti_names
+                   for n in ast.walk(node))
+
+    def _bookkeeping(stmt) -> bool:
+        if isinstance(stmt, ast.Pass):
+            return True
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            f = stmt.value.func
+            if (isinstance(f, ast.Attribute)
+                    and f.attr in {"add", "append", "discard", "update",
+                                   "remove", "pop"}
+                    and _revoked_ref(f.value)):
+                return all(not _uses_jti(a) or isinstance(a, ast.Name)
+                           for a in stmt.value.args)
+        if isinstance(stmt, (ast.Assign, ast.AugAssign)) and _revoked_ref(stmt):
+            return not _uses_jti(stmt.value)
+        if isinstance(stmt, ast.If) and not _uses_jti(stmt.test):
+            return (all(_bookkeeping(s) for s in stmt.body)
+                    and all(_bookkeeping(s) for s in stmt.orelse))
+        return False
+
+    def _guard_body_ok(ifnode: ast.If) -> bool:
+        return (all(_bookkeeping(s) for s in ifnode.body)
+                and all(_bookkeeping(s) for s in ifnode.orelse))
+
+    for node in ast.walk(func):
+        if not (isinstance(node, ast.Name) and node.id in jti_names
+                and isinstance(node.ctx, ast.Load)):
+            continue
+        p = parent.get(node)
+        if isinstance(p, ast.If) and p.test is node:
+            if not _guard_body_ok(p):
+                return False
+            continue
+        if (isinstance(p, ast.UnaryOp) and isinstance(p.op, ast.Not)
+                and p.operand is node):
+            gp = parent.get(p)
+            if isinstance(gp, ast.If) and gp.test is p and _guard_body_ok(gp):
+                continue
+            return False
+        if (isinstance(p, ast.Call) and isinstance(p.func, ast.Attribute)
+                and p.func.attr in {"add", "append", "discard", "update",
+                                    "remove", "pop"}
+                and node in p.args and _revoked_ref(p.func.value)):
+            continue
+        return False
+    return True
+
+
+def _jwt_weak_decode_is_jti_only(source: str, m: re.Match,
+                                 args: str) -> bool:
+    """M535：该次弱 decode 是否只用来取 jti 做令牌吊销（不是验签结论）。
+
+    nginx-server-manager 的 revoke_token() 故意不验签，只为读声明里的 jti
+    进吊销表：``unverified_payload = jwt.decode(token, options={"verify_signature":
+    False})`` 之后唯一用途是 ``unverified_payload.get("jti")``。只豁免这种
+    「左值变量后续只用于读 jti，且上下文有吊销/jti 语义」的形态；helper 里
+    真正拿 payload 做身份判断的弱 decode 仍会被 `source` 全量扫到。
+    只认「吊销函数体内、无 return/raise、payload 仅用于取 jti、jti 仅用于
+    真值守卫或 add/append 吊销表」的窄形态；不做固定窗口，宁可保留 FP。
+    """
+    fn = _jwt_py_enclosing_def(source, m.start())
+    if fn is None:
+        return False
+    name, start, end = fn
+    if not _JWT_REVOKE_DEF_RE.search(name):
+        return False
+    block = source[start:end]
+    line_start = source.rfind("\n", 0, m.start()) + 1
+    lhs_text = source[line_start:m.start()]
+    if re.search(r"=\s*[A-Za-z_]\w*\s*=\s*$", lhs_text):
+        return False                    # 链式别名赋值（claims = payload = ...）交给全量判
+    lhs = re.search(r"([A-Za-z_]\w*)\s*=\s*$", lhs_text)
+    if not lhs:
+        return False
+    var = lhs.group(1)
+    return _jwt_revoke_ast_ok(block, var)
+
 
 def jwt_weakness_verdict(source: str) -> bool | None:
     """JWT 验签绕过（M81）：显式关验签/允许 none/未签名解析器 → True。
@@ -352,20 +545,29 @@ def jwt_weakness_verdict(source: str) -> bool | None:
       · `.setSigningKey(...).parseClaimsJws(` → False
     无 JWT 解析调用 → None。
     """
+    # M535：仍扫全量 source（Hop helper 里的弱验签是常见真洞，不能缩小
+    # 扫描面）；只豁免能证明仅用于取 jti 做吊销的 weak decode ——
+    # nginx-server-manager 的 logout → ... → revoke_token 正是这种形态。
     weak = False
     seen = False
     for m in re.finditer(r"\bjwt\s*\.\s*decode\s*\(", source):
-        seen = True
         args = _balanced_cond(source, m.end())
         if args is None:
+            seen = True
             continue
-        if re.search(r"[\"']verify_signature[\"']\s*:\s*False", args) \
+        _is_weak = bool(
+                re.search(r"[\"']verify_signature[\"']\s*:\s*False", args) \
                 or re.search(r"\bverify\s*=\s*False", args) \
                 or re.search(r"[\"']algorithms[\"']\s*:\s*\[[^\]]*"
                              r"[\"']none[\"']", args, re.I) \
                 or re.search(r"\balgorithms\s*=\s*\[[^\]]*[\"']none[\"']",
-                             args, re.I):
-            weak = True
+                             args, re.I))
+        if not _is_weak:
+            seen = True
+            continue
+        if _jwt_weak_decode_is_jti_only(source, m, args):
+            continue                      # 只读 jti 做吊销：不是验签绕过
+        weak = True
     if weak:
         return True
 
@@ -1517,6 +1719,204 @@ def _redir_sensitive_token_leak(body: str, source: str) -> bool:
     return False
 
 
+_REDIR_SAFE_PREFIX_RE = re.compile(r"^/(?!/)[A-Za-z0-9_.-]+/")
+
+
+def _redir_argument_text(text: str, open_idx: int) -> str | None:
+    """M535：从 `(` 处引号/转义/括号感知地取配平实参（字符串内括号不算）。"""
+    depth = 0
+    quote = ""
+    esc = False
+    for i in range(open_idx, len(text)):
+        ch = text[i]
+        if quote:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == quote:
+                quote = ""
+            continue
+        if ch in "\"'":
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_idx + 1:i]
+    return None
+
+
+def _redir_split_args(args: str) -> list[str]:
+    """M535：按顶层逗号拆实参（字符串内逗号与嵌套括号不算分隔符）。"""
+    out: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    quote = ""
+    esc = False
+    for ch in args:
+        if quote:
+            buf.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == quote:
+                quote = ""
+            continue
+        if ch in "\"'":
+            quote = ch
+            buf.append(ch)
+        elif ch in "([{":
+            depth += 1
+            buf.append(ch)
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            out.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        out.append("".join(buf).strip())
+    return out
+
+
+def _redir_target_is_constant_or_same_origin(expr: str) -> bool:
+    """M535：跳转目标是否纯字面量，或 M337a 的同源固定前缀 + 拼接。"""
+    e = (expr or "").strip()
+    if not e:
+        return False
+    if re.fullmatch(r'"(?:\\.|[^"\\])*"', e):
+        return True
+    m = re.match(r'"([^"\n]*)"\s*(?:\+|\.\s*concat\s*\()', e)
+    return bool(m and _REDIR_SAFE_PREFIX_RE.match(m.group(1)))
+
+
+def _redir_dynamic_assigned_target(body: str) -> bool:
+    """M535：变量先赋动态 redirect 目标、随后被原样 return 的形态。
+
+    必须绑定左值：`String v = "redirect:" + next; return v;` 才算；
+    被无条件常量覆盖、只被 lambda/日志引用、`if (next == "redirect:" + ...)`
+    的比较都不算。字符串与字符字面量先等长掩码（`"url = {}"` 不是赋值），
+    条件分支里的常量覆盖（`if (safe) v = "/home";`）也不杀死动态路径。
+    """
+    from core.slicer.ir import _mask_strings
+    mask = _mask_strings(body)
+    if len(mask) != len(body):
+        return False                    # 掩盖必须保长，否则保守不豁免
+    depths = [0] * (len(mask) + 1)
+    depth = 0
+    for i, ch in enumerate(mask):
+        depths[i] = depth
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+    depths[len(mask)] = depth
+    lambda_spans: list[tuple[int, int]] = []
+    for lm in re.finditer(r"->\s*\{", mask):
+        begin = lm.end() - 1
+        nested = 0
+        for j in range(begin, len(mask)):
+            if mask[j] == "{":
+                nested += 1
+            elif mask[j] == "}":
+                nested -= 1
+                if nested == 0:
+                    lambda_spans.append((begin, j))
+                    break
+    for m in re.finditer(
+            r'"redirect:([^"\n]*)"\s*(?:\+|\.\s*concat\s*\()', body):
+        if _REDIR_SAFE_PREFIX_RE.match(m.group(1)):
+            continue
+        before = mask[:m.start()]
+        am = re.search(r"(?<![=!<>])=(?!=)\s*$", before)
+        if not am:
+            continue
+        lhs = before[:am.start()]
+        vm = re.search(r"([A-Za-z_]\w*)\s*$", lhs)
+        if not vm:
+            continue
+        var = vm.group(1)
+        if re.search(r"(?<![=!<>])=(?!=)\s*$", lhs[:vm.start()]):
+            continue                    # 链式赋值（a = b = ...）不证明归属
+        assign_pos = vm.start()
+        dyn_depth = depths[assign_pos]
+        for rm in re.finditer(rf"\breturn\s+{re.escape(var)}\s*;", mask):
+            if rm.start() <= am.end():
+                continue
+            if any(lo <= rm.start() <= hi for lo, hi in lambda_spans):
+                continue                # lambda 里的 return 不是外层返回
+            killed = False
+            for a2 in re.finditer(
+                    rf"(?<![A-Za-z0-9_]){re.escape(var)}\s*(?<![=!<>])=(?!=)",
+                    mask[assign_pos + len(var):rm.start()]):
+                pos2 = assign_pos + len(var) + a2.start()
+                if depths[pos2] > dyn_depth:
+                    continue            # 分支内覆盖：另一条路径仍返回动态值
+                # 只看**当前简单语句**的前缀（最近的分号/花括号之后），
+                # 同一物理行里更早的 if 不能把无条件覆盖误判成条件覆盖。
+                stmt_start = max(
+                    mask.rfind(";", 0, pos2),
+                    mask.rfind("{", 0, pos2),
+                    mask.rfind("}", 0, pos2),
+                ) + 1
+                prefix = mask[stmt_start:pos2]
+                if (depths[pos2] == dyn_depth
+                        and re.search(r"\b(?:if|else|for|while|switch|"
+                                      r"case|catch)\b", prefix)):
+                    continue            # 无花括号的同行条件覆盖
+                killed = True
+                break
+            if not killed:
+                return True
+    return False
+
+
+def _has_dynamic_redir_sink(body: str) -> bool:
+    """M535：入口体里是否另有非常量的 Location 下发目标。
+
+    只用于常量早退的守卫：同一方法里既有 `return "redirect:/home"` 这样的
+    编译期常量、又有 `return "redirect:" + next` 这样的动态分支时，不能因为
+    看到一处常量就把整个方法判 False（会掩盖真漏洞）。
+    M337a 的「同源固定前缀 + 变量」不算动态；纯字面量也不算。
+    """
+    # Spring 视图前缀：return "redirect:" + x / ModelAndView("redirect:" + x)
+    # 以及等价的 `.concat(x)` 拼接（不能只认加号）。
+    for m in re.finditer(
+            r'(?:return\s+"redirect:|new\s+(?:[\w.]*\.)?ModelAndView\s*'
+            r'\(\s*"redirect:)([^"\n]*)"\s*(?:\+|\.\s*concat\s*\()', body):
+        if not _REDIR_SAFE_PREFIX_RE.match(m.group(1)):
+            return True
+    # 先赋值再 return 的动态视图目标（必须绑定左值且确实被返回）
+    if _redir_dynamic_assigned_target(body):
+        return True
+    # Location 下发 API：sendRedirect / new RedirectView
+    for m in re.finditer(r'(?:\.\s*sendRedirect\s*\(|'
+                         r'new\s+(?:[\w.]*\.)?RedirectView\s*\()', body):
+        args = _redir_argument_text(body, m.end() - 1)
+        if args is None:
+            continue
+        parts = _redir_split_args(args)
+        if not parts or not _redir_target_is_constant_or_same_origin(parts[0]):
+            return True
+    # Location 响应头：setHeader/addHeader("Location", target)
+    for m in re.finditer(r"\.\s*(?:setHeader|addHeader)\s*\(", body):
+        args = _redir_argument_text(body, m.end() - 1)
+        if args is None:
+            continue
+        parts = _redir_split_args(args)
+        if len(parts) < 2 or not re.fullmatch(
+                r'\s*"[Ll]ocation"\s*', parts[0]):
+            continue
+        if not _redir_target_is_constant_or_same_origin(parts[1]):
+            return True
+    return False
+
+
 def redir_verdict(source: str) -> bool | None:
     if _looks_python(source):
         return _py_redir_verdict(source)
@@ -1584,7 +1984,10 @@ def redir_verdict(source: str) -> bool | None:
     # 目标地址是编译期常量（`return "redirect:/index"`）→ 没有可控输入，不是漏洞。
     # 这里必须放在拼接判断之前：常量字符串既"命中了 redirect: 前缀"又"没有拼接"，
     # 单看 sink 命中会直接判成为真。
-    if REDIR_CONST_TARGET_RE.search(body):
+    # M535：只有"没有其它动态目标"时才早退 —— 常量分支 + 动态分支并存时
+    # 常量匹配会掩盖真漏洞（`if (...) return "redirect:/home"` + `redirect: + next`）。
+    if (REDIR_CONST_TARGET_RE.search(body)
+            and not _has_dynamic_redir_sink(body)):
         return False
 
     # 有 Location 下发，且经过白名单 → 安全

@@ -125,11 +125,16 @@ COUNTS = {"n": 0}
 
 # Tier 1 断言数的离线基线：任何断言被悄悄跳过（缩水）都会在收尾处判红。
 # 新增/迁移断言时同步改这个数 —— 这是有意的"改基线要留痕"。
-# 2,299 = Tier 1 实际执行数（含「失败清单为空」与「未探测」两条，不含本行自检）。
+# 2,316 = Tier 1 实际执行数（含「失败清单为空」与「未探测」两条，不含本行自检）。
 # v1.5.47 校准（+10：[368] M531 回归锁，含审核补强边界反例）。
 # M532 校准（+7：[369] Python 测试文件名降噪：4 正例 + 3 反例）。
 # M533/M534 校准（+7：[370] 雷达口径文案 + [371] tag 回填/证据缺口落盘）。
-TIER1_OFFLINE_BASELINE = 2299
+# M535 校准（+5：[372] tag 超时收紧 / redir 混分支 / logout jwt 归属）。
+# M535 复审补强（+9：helper 弱 decode 不丢 / M337a 引号逗号括号 / concat 混分支 /
+# tag 失败不阻断 / 豁免收窄到纯吊销副作用 / 赋值绑定左值）。
+# M535 三审补强（+2：AST 判 return/raise 单行套；条件覆盖/lambda/日志字符串）。
+# M535 四审补强（+1：同一物理行无条件覆盖按简单语句起点判条件）。
+TIER1_OFFLINE_BASELINE = 2316
 
 
 def check(label: str, got, want) -> None:
@@ -16800,6 +16805,297 @@ check("M534：run_one 把 evidence_complete / evidence_gaps 落进记录",
       (_M534_RUN_REC.get("evidence_complete"),
        _M534_RUN_REC.get("evidence_gaps")),
       (False, ["github_global_issues:skipped_generic"]))
+
+# ================= [372] M535：Batch 1（tag 超时 / redir 混分支 / logout jwt） =================
+print("\n[372] M535：tag 超时收紧 / redir 常量+动态混分支 / logout jwt 归属")
+
+_M535_CACHE = _M534_ROOT / "cache_m535"
+with _mock395.patch.object(_us534, "remote_url",
+                           return_value=_M534_SRC.resolve().as_uri()), \
+        _mock395.patch.object(_us534, "_git",
+                              wraps=_us534._git) as _m535_git:
+    _M535_SYNC = _us534.sync_repo("acme/tagged", dest_root=_M535_CACHE)
+_M535_TAG_CALLS = [c for c in _m535_git.call_args_list
+                   if c.args and c.args[0] and c.args[0][0] == "fetch"
+                   and "--tags" in c.args[0]]
+check("M535：补 tag timeout=30 且 --no-recurse-submodules",
+      [(c.kwargs.get("timeout"), "--no-recurse-submodules" in c.args[0])
+       for c in _M535_TAG_CALLS], [(30, True)])
+
+_M535_REAL_GIT = _us534._git
+
+
+def _m535_fail_tags(args, cwd=None, timeout=None):
+    if args and args[0] == "fetch" and "--tags" in args:
+        return 1, "TimeoutExpired: tag fetch timed out"
+    return _M535_REAL_GIT(args, cwd=cwd, timeout=timeout)
+
+
+with _mock395.patch.object(_us534, "_git", side_effect=_m535_fail_tags):
+    _M535_SYNC_TAG_FAIL = _us534.sync_repo(
+        "acme/tagged", dest_root=_M535_CACHE)
+check("M535：补 tag 超时/失败不阻断 sync_repo 主流程（best-effort）",
+      _M535_SYNC_TAG_FAIL.get("status"), "OK")
+
+_M535_REDIR_MIXED = '''@Controller
+public class GoController {
+    @GetMapping("/go")
+    public String go(@RequestParam String next) {
+        if (next.startsWith("/local/")) {
+            return "redirect:/home";
+        }
+        return "redirect:" + next;
+    }
+}
+'''
+check("M535：常量 + 动态多分支并存 → redir True（不被常量早退掩盖）",
+      _verdict("redir", _M535_REDIR_MIXED), True)
+
+_M535_REDIR_QUALIFIED = '''@Controller
+public class LoginController {
+    @GetMapping("/logout")
+    public org.springframework.web.servlet.ModelAndView logout() {
+        return new org.springframework.web.servlet.ModelAndView(
+            "redirect:/user/login");
+    }
+}
+'''
+check("M535：包名限定 ModelAndView 纯常量 → redir False（防放宽）",
+      _verdict("redir", _M535_REDIR_QUALIFIED), False)
+
+_M535_LOGOUT_SLICE = '''// Route: /auth/logout
+async def logout(session_id: str = Form(...)):
+    success = session_manager.destroy_session(session_id)
+    return {"message": "Logged out successfully" if success else "Session not found"}
+
+// ---- 跨文件辅助方法实现（入口方法调用的外部方法，按跳展开）----
+// 来自 auth.py:444 [Hop 1]
+    def destroy_session(self, session_id: str) -> bool:
+        removed_session = self.active_sessions.pop(session_id, None)
+        if removed_session and "token" in removed_session:
+            self.revoke_token(removed_session["token"])
+        return removed_session is not None
+// 来自 auth.py:480 [Hop 2]
+    def revoke_token(self, token: str):
+        unverified_payload = jwt.decode(
+            token, options={"verify_signature": False})
+        jti = unverified_payload.get("jti")
+        if jti:
+            self.revoked_tokens.add(jti)
+'''
+check("M535：logout 的弱 decode 只在辅助段 → 不判 jwt_weakness（None）",
+      _verdict("jwt_weakness", _M535_LOGOUT_SLICE), None)
+
+_M535_DIRECT_WEAK = '''// Route: /token
+def token(req):
+    return jwt.decode(req.token, options={"verify_signature": False})
+'''
+check("M535：入口体自己的弱 decode 仍判 True（防收紧过度）",
+      _verdict("jwt_weakness", _M535_DIRECT_WEAK), True)
+
+_M535_HELPER_AUTH = '''// Route: /me
+def protected_route(token):
+    return verify_token(token)
+
+// ---- 跨文件辅助方法实现（入口方法调用的外部方法，按跳展开）----
+// 来自 auth.py:480 [Hop 1]
+def verify_token(token):
+    return jwt.decode(token, options={"verify_signature": False})
+'''
+_M535_HELPER_SUB = '''// Route: /me
+def me(token):
+    return _identity(token)
+
+// ---- 跨文件辅助方法实现（入口方法调用的外部方法，按跳展开）----
+// 来自 auth.py:10 [Hop 1]
+def _identity(token):
+    payload = jwt.decode(token, options={"verify_signature": False})
+    return payload["sub"]
+'''
+check("M535：跨文件 helper 的弱 decode 仍算入口（直接返回 / 用 payload 都防漏报）",
+      (_verdict("jwt_weakness", _M535_HELPER_AUTH),
+       _verdict("jwt_weakness", _M535_HELPER_SUB)), (True, True))
+
+_M535_HELPER_STRONG = '''// Route: /me
+def me(token):
+    return _identity(token)
+
+// ---- 跨文件辅助方法实现（入口方法调用的外部方法，按跳展开）----
+// 来自 auth.py:10 [Hop 1]
+def _identity(token):
+    payload = jwt.decode(token, key, algorithms=["HS256"])
+    return payload["sub"]
+'''
+check("M535：跨文件 helper 的强验签仍判 False",
+      _verdict("jwt_weakness", _M535_HELPER_STRONG), False)
+
+_M535_REDIR_COMMA_SEND = (
+    '@GetMapping("/r")\npublic void r(String next) '
+    '{ response.sendRedirect("/fixed/a,b/" + next); }')
+_M535_REDIR_COMMA_VIEW = (
+    '@GetMapping("/v")\npublic RedirectView v(String next) '
+    '{ return new RedirectView("/fixed/a,b/" + next); }')
+_M535_REDIR_PAREN_SEND = (
+    '@GetMapping("/r")\npublic void r(String next) '
+    '{ response.sendRedirect("/fixed/a)b/" + next); }')
+check("M535：引号内逗号/右括号不破坏 M337a 同源固定前缀判定",
+      (_verdict("redir", _M535_REDIR_COMMA_SEND),
+       _verdict("redir", _M535_REDIR_COMMA_VIEW),
+       _verdict("redir", _M535_REDIR_PAREN_SEND)),
+      (False, False, False))
+
+_M535_REDIR_CONCAT = '''@Controller
+public class GoController {
+    @GetMapping("/go")
+    public String go(@RequestParam String next) {
+        if (next.startsWith("/local/")) {
+            return "redirect:/home";
+        }
+        return "redirect:".concat(next);
+    }
+}
+'''
+check("M535：常量 + `redirect:`.concat(next) 并存 → redir True",
+      _verdict("redir", _M535_REDIR_CONCAT), True)
+
+_M535_REDIR_ASSIGNED = '''@Controller
+public class GoController {
+    @GetMapping("/go")
+    public String go(@RequestParam String next) {
+        if (next.startsWith("/local/")) {
+            return "redirect:/home";
+        }
+        String target = "redirect:" + next;
+        return target;
+    }
+}
+'''
+check("M535：常量 + 赋值后返回的动态目标并存 → redir True",
+      _verdict("redir", _M535_REDIR_ASSIGNED), True)
+
+_M535_LOGOUT_JTI_DECISIVE = '''// Route: /protected
+def protected_route(token):
+    payload = jwt.decode(token, options={"verify_signature": False})
+    jti = payload.get("jti")
+    if jti in revoked_tokens:
+        return False
+    return True
+'''
+_M535_LOGOUT_CHAINED = '''// Route: /protected
+def protected_route(token):
+    claims = payload = jwt.decode(token, options={"verify_signature": False})
+    jti = payload.get("jti")
+    return claims["sub"]
+'''
+check("M535：jti 决定放行 / 链式别名 不享受吊销豁免（仍 True）",
+      (_verdict("jwt_weakness", _M535_LOGOUT_JTI_DECISIVE),
+       _verdict("jwt_weakness", _M535_LOGOUT_CHAINED)), (True, True))
+
+_M535_LOGOUT_LONG = (
+    "    def revoke_token(self, token):\n"
+    "        unverified_payload = jwt.decode(\n"
+    "            token, options={\"verify_signature\": False})\n"
+    "        jti = unverified_payload.get(\"jti\")\n"
+    "        if jti:\n"
+    "            self.revoked_tokens.add(jti)\n"
+    "        note = \"" + "x" * 1300 + "\"\n"
+    "        return unverified_payload[\"sub\"]\n")
+check("M535：吊销函数里 payload 隔 >1200 字符仍用于返回 → 仍 True（扫完整函数）",
+      _verdict("jwt_weakness", _M535_LOGOUT_LONG), True)
+
+_M535_REDIR_OVERWRITE = '''public class C {
+    public String f(String next) {
+        if (next != null) return "redirect:/home";
+        String v = "redirect:" + next;
+        v = "redirect:/home";
+        return v;
+    }
+}'''
+_M535_REDIR_ATTEMPTED = '''public class C {
+    public String f(String next) {
+        if (next != null) return "redirect:/home";
+        String attempted = "redirect:" + next;
+        logger.warn(attempted);
+        return "redirect:/home";
+    }
+}'''
+_M535_REDIR_EQ = '''public class C {
+    public String f(String next) {
+        if (next != null) return "redirect:/home";
+        if (next == "redirect:" + next) return "redirect:/home";
+        return "redirect:/home";
+    }
+}'''
+check("M535：赋值被常量覆盖 / 未返回 / == 比较 不算动态（防放宽）",
+      (_verdict("redir", _M535_REDIR_OVERWRITE),
+       _verdict("redir", _M535_REDIR_ATTEMPTED),
+       _verdict("redir", _M535_REDIR_EQ)), (False, False, False))
+
+_M535_JWT_INLINE_ADMIN = '''def blacklist_guard(token):
+    payload = jwt.decode(token, options={"verify_signature": False})
+    jti = payload.get("jti")
+    if jti: return {"role": "admin"}
+'''
+_M535_JWT_INLINE_TRUE = '''def blacklist_guard(token):
+    payload = jwt.decode(token, options={"verify_signature": False})
+    jti = payload.get("jti")
+    if jti: return True
+'''
+_M535_JWT_INLINE_RAISE = '''def blacklist_guard(token):
+    payload = jwt.decode(token, options={"verify_signature": False})
+    jti = payload.get("jti")
+    if not jti: raise ValueError("bad")
+'''
+check("M535：jti 单行套 return/raise 不算纯吊销（AST 判整函数）",
+      (_verdict("jwt_weakness", _M535_JWT_INLINE_ADMIN),
+       _verdict("jwt_weakness", _M535_JWT_INLINE_TRUE),
+       _verdict("jwt_weakness", _M535_JWT_INLINE_RAISE)), (True, True, True))
+
+_M535_REDIR_COND_OVERRIDE = '''public class C {
+    public String f(String next) {
+        if (next != null) return "redirect:/home";
+        String v = "redirect:" + next;
+        if (safe) v = "redirect:/home";
+        return v;
+    }
+}'''
+_M535_REDIR_LAMBDA = '''public class C {
+    public String f(String next) {
+        if (next != null) return "redirect:/home";
+        String v = "redirect:" + next;
+        Supplier<String> s = () -> { return v; };
+        return "redirect:/home";
+    }
+}'''
+_M535_REDIR_LOG_STRING = '''public class C {
+    public String f(String next) {
+        if (next != null) return "redirect:/home";
+        String url = "redirect:" + next;
+        logger.info("url = {}", url);
+        return url;
+    }
+}'''
+check("M535：条件覆盖仍可达动态 / lambda 内 return 不算 / 日志字符串不是赋值",
+      (_verdict("redir", _M535_REDIR_COND_OVERRIDE),
+       _verdict("redir", _M535_REDIR_LAMBDA),
+       _verdict("redir", _M535_REDIR_LOG_STRING)), (True, False, True))
+
+_M535_REDIR_OVERWRITE_INLINE = '''public class C {
+    public String f(String next) {
+        if (next != null) return "redirect:/home";
+        String v = "redirect:" + next; v = "redirect:/home"; return v;
+    }
+}'''
+_M535_REDIR_OVERWRITE_AFTER_BLOCK = '''public class C {
+    public String f(String next) {
+        if (next != null) return "redirect:/home";
+        String v = "redirect:" + next; if (safe) { logger.info("x"); } v = "redirect:/home"; return v;
+    }
+}'''
+check("M535：同一物理行的无条件覆盖仍杀死动态（按简单语句起点判条件）",
+      (_verdict("redir", _M535_REDIR_OVERWRITE_INLINE),
+       _verdict("redir", _M535_REDIR_OVERWRITE_AFTER_BLOCK)),
+      (False, False))
 
 check("M148：失败清单为空", len(FAILS), 0)
 

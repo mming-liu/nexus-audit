@@ -166,8 +166,10 @@ def sync_repo(slug: str, dest_root: Path = CACHE_ROOT,
                     "slug": slug, "branch": "", "path": str(dest)}
         branch = _current_branch(dest, slug)
     # M534：显式 --tags 覆盖历史缓存里的 remote.origin.tagOpt=--no-tags。
-    _git(["fetch", "--depth", str(depth), "--tags", "origin"],
-         cwd=dest, timeout=180)
+    # M535：补 tag 只服务 cache_git_tags 回填，压到 30s 且不递归子模块
+    # （大仓补标签不应卡满 3 分钟；超时/失败仍只影响版本证据）。
+    _git(["fetch", "--depth", str(depth), "--no-recurse-submodules",
+          "--tags", "origin"], cwd=dest, timeout=30)
     rc, sha = _git(["rev-parse", "HEAD"], cwd=dest, timeout=30)
     if rc != 0:
         return {"status": "UNKNOWN", "reason": "rev_parse_failed",
