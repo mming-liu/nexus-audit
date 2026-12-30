@@ -645,26 +645,37 @@ def _py_alias_read_file(path: Path | None, ctx: dict) -> str | None:
 
 
 def _py_alias_expr_auth(expr, source: str, file_path: Path | None,
-                        ctx: dict, seen: set) -> bool:
-    """M541：AST 表达式是否最终指向鉴权依赖（不靠裸文本/注释）。"""
+                        ctx: dict, seen: set,
+                        in_depends: bool = False) -> bool:
+    """M541：AST 表达式是否最终指向鉴权依赖（不靠裸文本/注释）。
+
+    M541 复审：未解析的 Name/Attribute 仅在 Depends(...) 内部按依赖名识别；
+    裸露在 dependencies=... 的未解析标识符 fail-closed。
+    """
     if expr is None:
         return False
     if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
-        return any(_py_alias_expr_auth(e, source, file_path, ctx, seen)
+        return any(_py_alias_expr_auth(e, source, file_path, ctx, seen,
+                                       in_depends=in_depends)
                    for e in expr.elts)
     if isinstance(expr, ast.Call):
         dep = _py_depends_arg(expr)
         if dep is not None:
-            return _py_alias_expr_auth(dep, source, file_path, ctx, seen)
+            return _py_alias_expr_auth(dep, source, file_path, ctx, seen,
+                                       in_depends=True)
         return False
     if isinstance(expr, ast.Starred):
-        return _py_alias_expr_auth(expr.value, source, file_path, ctx, seen)
+        return _py_alias_expr_auth(expr.value, source, file_path, ctx, seen,
+                                   in_depends=in_depends)
     if isinstance(expr, ast.Name):
         _tree, defs, syms, mods, _s, _f = _py_alias_module_data(
             source, file_path, ctx)
         if expr.id in defs or expr.id in syms or expr.id in mods:
-            return _py_alias_name_auth(expr.id, source, file_path, ctx, seen)
-        return _py_auth_dep_name(expr.id)
+            return _py_alias_name_auth(expr.id, source, file_path, ctx, seen,
+                                       in_depends=in_depends)
+        if in_depends:
+            return _py_auth_dep_name(expr.id)
+        return False
     if isinstance(expr, ast.Attribute):
         if isinstance(expr.value, ast.Name):
             _tree, _defs, _syms, mods, _s, _f = _py_alias_module_data(
@@ -676,24 +687,30 @@ def _py_alias_expr_auth(expr, source: str, file_path: Path | None,
                 tgt_src = _py_alias_read_file(target, ctx)
                 if target is not None and tgt_src is not None:
                     return _py_alias_name_auth(
-                        expr.attr, tgt_src, target, ctx, seen)
-        return _py_auth_dep_name(expr.attr)
+                        expr.attr, tgt_src, target, ctx, seen,
+                        in_depends=in_depends)
+        if in_depends:
+            return _py_auth_dep_name(expr.attr)
+        return False
     if isinstance(expr, ast.Subscript):
-        return _py_alias_expr_auth(expr.value, source, file_path, ctx, seen)
+        return _py_alias_expr_auth(expr.value, source, file_path, ctx, seen,
+                                   in_depends=in_depends)
     return False
 
 
 def _py_alias_name_auth(name: str, source: str, file_path: Path | None,
-                        ctx: dict, seen: set) -> bool:
+                        ctx: dict, seen: set,
+                        in_depends: bool = False) -> bool:
     key = (str(file_path.resolve()) if file_path is not None else "<mem>",
-           name)
+           name, in_depends)
     if key in seen:
         return False
     seen.add(key)
     _tree, defs, syms, mods, _s, _f = _py_alias_module_data(
         source, file_path, ctx)
     if name in defs:
-        return _py_alias_expr_auth(defs[name], source, file_path, ctx, seen)
+        return _py_alias_expr_auth(defs[name], source, file_path, ctx, seen,
+                                   in_depends=in_depends)
     if name in syms:
         level, mod, orig = syms[name]
         target = _py_alias_module_path(
@@ -705,11 +722,14 @@ def _py_alias_name_auth(name: str, source: str, file_path: Path | None,
                 level, sub, file_path, ctx["root"], ctx["repo_root"])
         tgt_src = _py_alias_read_file(target, ctx)
         if target is not None and tgt_src is not None:
-            return _py_alias_name_auth(orig, tgt_src, target, ctx, seen)
+            return _py_alias_name_auth(orig, tgt_src, target, ctx, seen,
+                                       in_depends=in_depends)
         return False
     if name in mods:
         return False
-    return _py_auth_dep_name(name)
+    if in_depends:
+        return _py_auth_dep_name(name)
+    return False
 
 
 def _py_service_root(repo_root: Path | None, rel_file: str) -> Path | None:
@@ -2084,16 +2104,52 @@ def _py_is_http_middleware_decorator(dec) -> bool:
             and arg.value.strip().lower() == "http")
 
 
+def _py_http_reject_status_value(expr) -> bool:
+    """M541：401/403 状态码字面量或常量属性（不认字符串/比较表达式）。"""
+    if isinstance(expr, ast.Constant):
+        return (isinstance(expr.value, int)
+                and not isinstance(expr.value, bool)
+                and expr.value in (401, 403))
+    if isinstance(expr, ast.Attribute):
+        return "401" in expr.attr or "403" in expr.attr
+    return False
+
+
+def _py_call_is_http_reject(call) -> bool:
+    """M541：Response/异常构造调用是否携带 401/403 状态码。"""
+    if not isinstance(call, ast.Call):
+        return False
+    for kw in call.keywords:
+        if kw.arg == "status_code" and _py_http_reject_status_value(kw.value):
+            return True
+    for arg in call.args:
+        if _py_http_reject_status_value(arg):
+            return True
+    return False
+
+
 def _py_func_has_http_reject(node) -> bool:
-    """M541：函数体 AST 内是否有真实 401/403 状态码（字符串里的数字不算）。"""
+    """M541：仅阻断语句（Return/Raise）中真实返回或抛出 401/403 才算。
+
+    M541 复审：仅比较 `status_code == 401` 或日志记录 401 不构成拦截。
+    """
     for n in ast.walk(node):
-        if (isinstance(n, ast.Constant) and isinstance(n.value, int)
-                and not isinstance(n.value, bool)
-                and n.value in (401, 403)):
-            return True
-        if (isinstance(n, ast.Attribute)
-                and ("401" in n.attr or "403" in n.attr)):
-            return True
+        if isinstance(n, ast.Return):
+            if n.value is None:
+                continue
+            for sub in ast.walk(n.value):
+                if isinstance(sub, ast.Call) and _py_call_is_http_reject(sub):
+                    return True
+        elif isinstance(n, ast.Raise):
+            exc = n.exc
+            if exc is None:
+                continue
+            if isinstance(exc, ast.Call) and _py_call_is_http_reject(exc):
+                return True
+            for sub in ast.walk(exc):
+                if (isinstance(sub, ast.Constant)
+                        and _py_http_reject_status_value(sub)):
+                    return True
     return False
 
 
@@ -2243,8 +2299,10 @@ def _py_decorator_auth_middleware(service_dir: Path, app_file: Path,
     return False
 
 
-def _mw_dependency_fingerprint(service_dir: Path) -> tuple[tuple[str, int], ...]:
-    """middleware.py 与 middleware/**/*.py 的 (name, mtime_ns) 指纹。"""
+def _mw_dependency_fingerprint(service_dir: Path,
+                               app_file: Path | None = None
+                               ) -> tuple[tuple[str, int], ...]:
+    """middleware.py / middleware/**/*.py 与 app 入口同子服务 import 模块指纹。"""
     paths: list[Path] = []
     mw_file = service_dir / "middleware.py"
     if mw_file.is_file():
@@ -2255,6 +2313,13 @@ def _mw_dependency_fingerprint(service_dir: Path) -> tuple[tuple[str, int], ...]
                      if p.is_file()
                      and not any(part in _SCAN_SKIP_DIRS
                                  for part in p.parts))
+    if app_file is not None:
+        try:
+            app_src = app_file.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            app_src = ""
+        if app_src:
+            paths.extend(_py_app_import_files(app_src, app_file, service_dir))
     items: list[tuple[str, int]] = []
     uniq: set[Path] = set()
     for p in paths:
@@ -2297,7 +2362,7 @@ def _py_app_auth_middleware(repo_root: Path | None, rel_file: str) -> bool:
             try:
                 st = app_file.stat()
                 key = (str(app_file), st.st_mtime_ns,
-                       _mw_dependency_fingerprint(cur))
+                       _mw_dependency_fingerprint(cur, app_file))
             except OSError:
                 continue
             cached = _PY_APP_AUTH_MW_CACHE.get(key)
