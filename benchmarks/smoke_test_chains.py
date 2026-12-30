@@ -43,6 +43,14 @@ import atexit as _atexit
 import shutil as _shutil_mod
 _os.environ.setdefault("PYTHONUTF8", "1")
 _os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+# M541：冒烟内的临时 git 仓不得继承外层 GIT_*（pre-push 钩子会带入 GIT_DIR/
+# GIT_WORK_TREE/GIT_INDEX_FILE/GIT_PREFIX 等）。否则 `git init/config/add/
+# commit` 会写到外层仓库（历史事故：主仓 .git/config 被改成 smoke 用户，
+# 并混入 safe/vuln/init/old/fix/add admin 提交），[276] M286 的 records 也
+# 因此为空而 IndexError。进程级一次剥离，覆盖本文件及被调 cli/库函数内的
+# 全部 git 子进程。
+for _git_env_key in [k for k in _os.environ if k.startswith("GIT_")]:
+    _os.environ.pop(_git_env_key, None)
 # 本进程自己的 stdout/stderr 也要钉住：`run_all` 用管道捕获本脚本输出，
 # Windows 默认 cp936 下打印 `↔`/`→` 这类判据标签会 UnicodeEncodeError
 # （M150 实测：一行标签炸掉之后，后面的断言连带全红）。reconfigure 让
@@ -141,7 +149,10 @@ COUNTS = {"n": 0}
 # M540 复审补强（+11：P1-1 junction 拒绝不穿透 2 + P1-2 ssl/tls 不误重试 2 +
 # P1-3 清理失败不重试/回退清残 2 + P1-4 透传/注释/跨服务反例 3 +
 # P2-5 缓存按 middleware 指纹失效 1 + P2-6 daily_hunt.run 端到端根产物保护 1）。
-TIER1_OFFLINE_BASELINE = 2361
+# M541 校准（+12：[378] 依赖别名解析 4 + @app.middleware 安装函数 4 +
+# 应用级会话依赖 2 + 跨子服务不穿透 2 + middleware/http.py 缓存指纹 1，
+# 其中正例 4 条、负向反例 8 条）。
+TIER1_OFFLINE_BASELINE = 2373
 
 
 def check(label: str, got, want) -> None:
@@ -18001,6 +18012,300 @@ check("M540 复审 P2-6：daily_hunt.run(offline=True) 端到端保护根产物�
        _M540_E2E_JSON.read_text(encoding="utf-8") == _M540_E2E_PREV,
        _M540_E2E_SNAP.is_file(), _M540_E2E_SNAP_PRESERVED),
       (True, True, True, True, True))
+
+# ================= [378] M541：依赖别名 + @app.middleware 安装函数 + 应用级会话依赖 =================
+print("\n[378] M541：依赖别名解析 / @application.middleware(\"http\") 安装函数 / 应用级 dependencies")
+_M541_ROOT = Path(_ws_mkdtemp("m541_"))
+
+
+def _m541_mk(name: str, files: dict) -> Path:
+    root = _M541_ROOT / name
+    for rel, text in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+    return root
+
+
+# 正例 1：route 装饰器 dependencies=ADMIN_ONLY，别名从 routes/_utils.py 导入
+_M541_ALIAS_SVC = _m541_mk("alias_svc", {
+    "app.py": "from fastapi import FastAPI\napplication = FastAPI()\n",
+    "routes/_utils.py": (
+        "from fastapi import Depends\n"
+        "ADMIN_ONLY = [Depends(require_admin)]\n"),
+    "routes/persona.py": (
+        "from fastapi import APIRouter\n"
+        "from routes._utils import ADMIN_ONLY\n"
+        "router = APIRouter()\n"
+        "@router.delete('/{persona_id}', dependencies=ADMIN_ONLY)\n"
+        "async def delete_proxy_persona(persona_id: str):\n"
+        "    return {'ok': True}\n"),
+})
+_M541_ALIAS_RES = wild_noise.classify(
+    {"category": "authz", "unit": "delete_proxy_persona",
+     "file": "routes/persona.py"}, _M541_ALIAS_SVC)
+check("M541：路由 dependencies=ADMIN_ONLY 跨模块别名解析到鉴权依赖 → 拦截",
+      (_M541_ALIAS_RES.get("blocked"), _M541_ALIAS_RES.get("code")),
+      (True, wild_noise.AUTHZ_CLASS_OR_BASE_GUARD))
+
+# 正例 2：同文件别名 ADMIN_ONLY = Depends(require_admin)
+_M541_ALIAS_SAME_SVC = _m541_mk("alias_same", {
+    "app.py": "from fastapi import FastAPI\napplication = FastAPI()\n",
+    "routes/persona.py": (
+        "from fastapi import APIRouter, Depends\n"
+        "ADMIN_ONLY = Depends(require_admin)\n"
+        "router = APIRouter()\n"
+        "@router.delete('/{persona_id}', dependencies=ADMIN_ONLY)\n"
+        "async def delete_proxy_persona(persona_id: str):\n"
+        "    return {'ok': True}\n"),
+})
+check("M541：同文件 ADMIN_ONLY = Depends(require_admin) 别名 → 拦截",
+      wild_noise.classify(
+          {"category": "authz", "unit": "delete_proxy_persona",
+           "file": "routes/persona.py"}, _M541_ALIAS_SAME_SVC).get("blocked"),
+      True)
+
+# 负向 1：别名指向分页/DB session 等非鉴权依赖（即便别名名字带 ADMIN）
+_M541_NONAUTH_ALIAS_SVC = _m541_mk("alias_non_auth", {
+    "app.py": "from fastapi import FastAPI\napplication = FastAPI()\n",
+    "routes/_utils.py": (
+        "from fastapi import Depends\n"
+        "ADMIN_ONLY = [Depends(get_db_session), Depends(get_pagination)]\n"),
+    "routes/persona.py": (
+        "from fastapi import APIRouter\n"
+        "from routes._utils import ADMIN_ONLY\n"
+        "router = APIRouter()\n"
+        "@router.delete('/{persona_id}', dependencies=ADMIN_ONLY)\n"
+        "async def delete_proxy_persona(persona_id: str):\n"
+        "    return {'ok': True}\n"),
+})
+check("M541：别名指向非鉴权依赖（get_db_session/get_pagination）不误认",
+      wild_noise.classify(
+          {"category": "authz", "unit": "delete_proxy_persona",
+           "file": "routes/persona.py"}, _M541_NONAUTH_ALIAS_SVC).get("blocked"),
+      False)
+
+# 负向 2：注释/字符串中的 dependencies= 不误认
+_M541_COMMENT_ALIAS_SVC = _m541_mk("alias_comment", {
+    "app.py": "from fastapi import FastAPI\napplication = FastAPI()\n",
+    "routes/persona.py": (
+        "from fastapi import APIRouter, Depends\n"
+        "ADMIN_ONLY = [Depends(require_admin)]\n"
+        "router = APIRouter()\n"
+        "# @router.delete('/{persona_id}', dependencies=ADMIN_ONLY)\n"
+        "@router.delete('/{persona_id}')\n"
+        "async def delete_proxy_persona(persona_id: str):\n"
+        "    note = 'dependencies=ADMIN_ONLY'\n"
+        "    # dependencies=ADMIN_ONLY\n"
+        "    return {'ok': True}\n"),
+})
+check("M541：注释/字符串中的 dependencies= 不误认（AST）",
+      wild_noise.classify(
+          {"category": "authz", "unit": "delete_proxy_persona",
+           "file": "routes/persona.py"}, _M541_COMMENT_ALIAS_SVC).get("blocked"),
+      False)
+
+# 正例 3：@application.middleware("http") 注册在 install_*() 安装函数内
+_M541_MW_SVC = _m541_mk("mw_decorator", {
+    "app.py": (
+        "from fastapi import FastAPI\n"
+        "from middleware.http import install_controller_http_middleware\n"
+        "application = FastAPI()\n"
+        "install_controller_http_middleware(application)\n"),
+    "middleware/http.py": (
+        "from fastapi.responses import JSONResponse\n"
+        "def install_controller_http_middleware(app):\n"
+        "    @app.middleware('http')\n"
+        "    async def bearer_guard(request, call_next):\n"
+        "        auth = request.headers.get('authorization', '')\n"
+        "        if not auth.startswith('Bearer '):\n"
+        "            return JSONResponse({'detail': 'unauthorized'}, "
+        "status_code=401)\n"
+        "        return await call_next(request)\n"),
+    "routers/persona.py": (
+        "async def delete_proxy_persona(persona_id: str):\n"
+        "    return {'ok': True}\n"),
+})
+_M541_MW_RES = wild_noise.classify(
+    {"category": "authz", "unit": "delete_proxy_persona",
+     "file": "routers/persona.py"}, _M541_MW_SVC)
+check("M541：@application.middleware('http') 安装函数注册 fail-closed 鉴权 → 拦截",
+      (_M541_MW_RES.get("blocked"), _M541_MW_RES.get("code")),
+      (True, wild_noise.AUTHZ_CLASS_OR_BASE_GUARD))
+
+# 负向 3：装饰器安装函数内中间件无 401/403 拦截（CORS/日志/透传）不误认
+_M541_MW_NO_REJECT_SVC = _m541_mk("mw_no_reject", {
+    "app.py": (
+        "from fastapi import FastAPI\n"
+        "from middleware.http import install_controller_http_middleware\n"
+        "application = FastAPI()\n"
+        "install_controller_http_middleware(application)\n"),
+    "middleware/http.py": (
+        "def install_controller_http_middleware(app):\n"
+        "    @app.middleware('http')\n"
+        "    async def logging_middleware(request, call_next):\n"
+        "        auth = request.headers.get('authorization', '')\n"
+        "        return await call_next(request)\n"),
+    "routers/persona.py": (
+        "async def delete_proxy_persona(persona_id: str):\n"
+        "    return {'ok': True}\n"),
+})
+check("M541：@app.middleware('http') 安装函数无 401/403 拦截不误认",
+      wild_noise.classify(
+          {"category": "authz", "unit": "delete_proxy_persona",
+           "file": "routers/persona.py"},
+          _M541_MW_NO_REJECT_SVC).get("blocked"), False)
+
+# 负向 4：注释/字符串中的 middleware 装饰器不误认
+_M541_MW_GHOST_SVC = _m541_mk("mw_ghost", {
+    "app.py": (
+        "from fastapi import FastAPI\n"
+        "from middleware.http import install_controller_http_middleware\n"
+        "application = FastAPI()\n"
+        "install_controller_http_middleware(application)\n"),
+    "middleware/http.py": (
+        "from fastapi.responses import JSONResponse\n"
+        "def install_controller_http_middleware(app):\n"
+        "    # @app.middleware('http')\n"
+        "    # async def auth_guard(request, call_next):\n"
+        "    #     return JSONResponse(status_code=401)\n"
+        "    doc = ('@app.middleware(\"http\")\\n'\n"
+        "           'async def ghost(request, call_next):\\n'\n"
+        "           '    authorization = request.headers.get(\"authorization\")\\n'\n"
+        "           '    return JSONResponse(status_code=401)')\n"
+        "    return None\n"),
+    "routers/persona.py": (
+        "async def delete_proxy_persona(persona_id: str):\n"
+        "    return {'ok': True}\n"),
+})
+check("M541：注释/字符串中的 @app.middleware 装饰器不误认（AST）",
+      wild_noise.classify(
+          {"category": "authz", "unit": "delete_proxy_persona",
+           "file": "routers/persona.py"},
+          _M541_MW_GHOST_SVC).get("blocked"), False)
+
+# 正例 4：应用级 dependencies=[Depends(require_session_access)]
+_M541_APPDEP_SVC = _m541_mk("app_dep", {
+    "app.py": (
+        "from fastapi import FastAPI, Depends\n"
+        "application = FastAPI(dependencies=[Depends(require_session_access)])\n"),
+    "routers/network.py": (
+        "async def network_remove_hook(session_id: str):\n"
+        "    return {'ok': True}\n"),
+})
+_M541_APPDEP_RES = wild_noise.classify(
+    {"category": "authz", "unit": "network_remove_hook",
+     "file": "routers/network.py"}, _M541_APPDEP_SVC)
+check("M541：应用级 dependencies=[Depends(require_session_access)] → 拦截",
+      (_M541_APPDEP_RES.get("blocked"), _M541_APPDEP_RES.get("code")),
+      (True, wild_noise.AUTHZ_CLASS_OR_BASE_GUARD))
+
+# 负向 5：应用级 dependencies 指向非鉴权依赖不误认
+_M541_APPDEP_BAD_SVC = _m541_mk("app_dep_bad", {
+    "app.py": (
+        "from fastapi import FastAPI, Depends\n"
+        "application = FastAPI(dependencies=[Depends(get_pagination)])\n"),
+    "routers/network.py": (
+        "async def network_remove_hook(session_id: str):\n"
+        "    return {'ok': True}\n"),
+})
+check("M541：应用级 dependencies 指向非鉴权依赖（get_pagination）不误认",
+      wild_noise.classify(
+          {"category": "authz", "unit": "network_remove_hook",
+           "file": "routers/network.py"}, _M541_APPDEP_BAD_SVC).get("blocked"),
+      False)
+
+# 负向 6：Monorepo 跨子服务不穿透（装饰器安装函数）
+_M541_CROSS_MW = _m541_mk("cross_mw", {
+    "main.py": (
+        "from fastapi import FastAPI\n"
+        "from middleware.http import install_controller_http_middleware\n"
+        "app = FastAPI()\n"
+        "install_controller_http_middleware(app)\n"),
+    "middleware/http.py": (
+        "from fastapi.responses import JSONResponse\n"
+        "def install_controller_http_middleware(app):\n"
+        "    @app.middleware('http')\n"
+        "    async def bearer_guard(request, call_next):\n"
+        "        auth = request.headers.get('authorization', '')\n"
+        "        if not auth.startswith('Bearer '):\n"
+        "            return JSONResponse({'detail': 'unauthorized'}, "
+        "status_code=401)\n"
+        "        return await call_next(request)\n"),
+    "services/public_api/app.py": (
+        "from fastapi import FastAPI\n"
+        "from fastapi.middleware.cors import CORSMiddleware\n"
+        "app = FastAPI()\n"
+        "app.add_middleware(CORSMiddleware, allow_origins=['*'])\n"),
+    "services/public_api/routers/items.py": (
+        "def delete_item(item_id):\n    return {'ok': True}\n"),
+})
+check("M541：跨子服务不穿透：根 middleware 装饰器安装函数不覆盖 public 子服务",
+      wild_noise.classify(
+          {"category": "authz", "unit": "delete_item",
+           "file": "services/public_api/routers/items.py"},
+          _M541_CROSS_MW).get("blocked"), False)
+
+# 负向 7：Monorepo 跨子服务不穿透（依赖别名 import）
+_M541_CROSS_ALIAS = _m541_mk("cross_alias", {
+    "main.py": "from fastapi import FastAPI\napp = FastAPI()\n",
+    "routes/_utils.py": (
+        "from fastapi import Depends\n"
+        "ADMIN_ONLY = [Depends(require_admin)]\n"),
+    "services/public_api/app.py": (
+        "from fastapi import FastAPI\napp = FastAPI()\n"),
+    "services/public_api/routers/items.py": (
+        "from fastapi import APIRouter\n"
+        "from routes._utils import ADMIN_ONLY\n"
+        "router = APIRouter()\n"
+        "@router.delete('/{item_id}', dependencies=ADMIN_ONLY)\n"
+        "def delete_item(item_id):\n"
+        "    return {'ok': True}\n"),
+})
+check("M541：跨子服务不穿透：public 子服务不解析根 routes/_utils.py 依赖别名",
+      wild_noise.classify(
+          {"category": "authz", "unit": "delete_item",
+           "file": "services/public_api/routers/items.py"},
+          _M541_CROSS_ALIAS).get("blocked"), False)
+
+# 缓存指纹：middleware/http.py 改动必须使缓存键失效并重判
+_M541_CACHE_SVC = _m541_mk("mw_cache", {
+    "app.py": (
+        "from fastapi import FastAPI\n"
+        "from middleware.http import install_controller_http_middleware\n"
+        "application = FastAPI()\n"
+        "install_controller_http_middleware(application)\n"),
+    "middleware/http.py": (
+        "def install_controller_http_middleware(app):\n"
+        "    @app.middleware('http')\n"
+        "    async def auth_mw(request, call_next):\n"
+        "        return await call_next(request)\n"),
+    "routers/x.py": "def delete_x():\n    return {'ok': True}\n",
+})
+_M541_CACHE_R1 = wild_noise.classify(
+    {"category": "authz", "unit": "delete_x", "file": "routers/x.py"},
+    _M541_CACHE_SVC)
+_M541_CACHE_FILE = _M541_CACHE_SVC / "middleware" / "http.py"
+_M541_CACHE_FILE.write_text(
+    "from fastapi.responses import JSONResponse\n"
+    "def install_controller_http_middleware(app):\n"
+    "    @app.middleware('http')\n"
+    "    async def auth_mw(request, call_next):\n"
+    "        auth = request.headers.get('authorization', '')\n"
+    "        if not auth.startswith('Bearer '):\n"
+    "            return JSONResponse({'detail': 'unauthorized'}, "
+    "status_code=401)\n"
+    "        return await call_next(request)\n", encoding="utf-8")
+_st541 = _M541_CACHE_FILE.stat()
+_os.utime(_M541_CACHE_FILE,
+          ns=(_st541.st_atime_ns, _st541.st_mtime_ns + 2_000_000_000))
+_M541_CACHE_R2 = wild_noise.classify(
+    {"category": "authz", "unit": "delete_x", "file": "routers/x.py"},
+    _M541_CACHE_SVC)
+check("M541：middleware/http.py 改动使缓存键指纹失效并重判",
+      (_M541_CACHE_R1.get("blocked"), _M541_CACHE_R2.get("blocked"),
+       _M541_CACHE_R2.get("code")),
+      (False, True, wild_noise.AUTHZ_CLASS_OR_BASE_GUARD))
 
 check("M148：失败清单为空", len(FAILS), 0)
 

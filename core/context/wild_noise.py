@@ -526,14 +526,280 @@ def _py_ast(source: str):
         return None
 
 
-def _py_router_guard_vars(source: str) -> set[str]:
+def _py_depends_arg(expr):
+    """M541：取 `Depends(...)` 的第一个依赖实参（含 dependency= 关键字）。"""
+    if not isinstance(expr, ast.Call):
+        return None
+    f = expr.func
+    if not ((isinstance(f, ast.Name) and f.id == "Depends")
+            or (isinstance(f, ast.Attribute) and f.attr == "Depends")):
+        return None
+    if expr.args:
+        return expr.args[0]
+    for kw in expr.keywords:
+        if kw.arg == "dependency":
+            return kw.value
+    return None
+
+
+def _py_module_index(source: str, tree) -> tuple[dict, dict, dict]:
+    """M541：模块顶层依赖别名定义 + import 映射（只认顶层，AST 解析）。"""
+    defs: dict = {}
+    syms: dict = {}
+    mods: dict = {}
+    if tree is None:
+        return defs, syms, mods
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets, value = node.targets, node.value
+        elif isinstance(node, ast.AnnAssign):
+            targets, value = [node.target], node.value
+        else:
+            targets, value = [], None
+        if value is not None:
+            for t in targets:
+                if isinstance(t, ast.Name):
+                    defs[t.id] = value
+        if isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            level = int(node.level or 0)
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                local = alias.asname or alias.name
+                if node.module is None:
+                    mods[local] = (level, alias.name)
+                else:
+                    syms[local] = (level, mod, alias.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                local = alias.asname or alias.name.split(".")[0]
+                mods[local] = (0, alias.name)
+    return defs, syms, mods
+
+
+def _py_alias_module_path(level: int, module: str, cur_file: Path | None,
+                          root: Path | None,
+                          repo_root: Path | None) -> Path | None:
+    """M541：解析 import 模块到仓内文件；结果必须落在当前子服务边界内。"""
+    parts = [p for p in str(module or "").split(".") if p]
+    bases: list[Path] = []
+    if level > 0:
+        if cur_file is None:
+            return None
+        base = cur_file.parent
+        for _ in range(level - 1):
+            base = base.parent
+        bases.append(base)
+    else:
+        if root is not None:
+            bases.append(root)
+        if repo_root is not None and repo_root != root:
+            bases.append(repo_root)
+    for base in bases:
+        cands: list[Path] = []
+        if parts:
+            cands.append(base.joinpath(*parts).with_suffix(".py"))
+        cands.append(base.joinpath(*parts, "__init__.py"))
+        for cand in cands:
+            try:
+                if not cand.is_file():
+                    continue
+                rp = cand.resolve()
+                if root is not None:
+                    rr = root.resolve()
+                    if rp != rr and rr not in rp.parents:
+                        continue
+                return rp
+            except OSError:
+                continue
+    return None
+
+
+def _py_alias_module_data(source: str, file_path: Path | None,
+                          ctx: dict):
+    key = (str(file_path.resolve()) if file_path is not None else "<mem>",
+           id(source) if file_path is None else "")
+    cached = ctx["info"].get(key)
+    if cached is not None:
+        return cached
+    tree = _py_ast(source)
+    defs, syms, mods = _py_module_index(source, tree)
+    cached = (tree, defs, syms, mods, source, file_path)
+    ctx["info"][key] = cached
+    return cached
+
+
+def _py_alias_read_file(path: Path | None, ctx: dict) -> str | None:
+    if path is None:
+        return None
+    key = str(path.resolve())
+    if key in ctx["src"]:
+        return ctx["src"][key]
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        text = None
+    ctx["src"][key] = text
+    return text
+
+
+def _py_alias_expr_auth(expr, source: str, file_path: Path | None,
+                        ctx: dict, seen: set) -> bool:
+    """M541：AST 表达式是否最终指向鉴权依赖（不靠裸文本/注释）。"""
+    if expr is None:
+        return False
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        return any(_py_alias_expr_auth(e, source, file_path, ctx, seen)
+                   for e in expr.elts)
+    if isinstance(expr, ast.Call):
+        dep = _py_depends_arg(expr)
+        if dep is not None:
+            return _py_alias_expr_auth(dep, source, file_path, ctx, seen)
+        return False
+    if isinstance(expr, ast.Starred):
+        return _py_alias_expr_auth(expr.value, source, file_path, ctx, seen)
+    if isinstance(expr, ast.Name):
+        _tree, defs, syms, mods, _s, _f = _py_alias_module_data(
+            source, file_path, ctx)
+        if expr.id in defs or expr.id in syms or expr.id in mods:
+            return _py_alias_name_auth(expr.id, source, file_path, ctx, seen)
+        return _py_auth_dep_name(expr.id)
+    if isinstance(expr, ast.Attribute):
+        if isinstance(expr.value, ast.Name):
+            _tree, _defs, _syms, mods, _s, _f = _py_alias_module_data(
+                source, file_path, ctx)
+            if expr.value.id in mods:
+                level, mod = mods[expr.value.id]
+                target = _py_alias_module_path(
+                    level, mod, file_path, ctx["root"], ctx["repo_root"])
+                tgt_src = _py_alias_read_file(target, ctx)
+                if target is not None and tgt_src is not None:
+                    return _py_alias_name_auth(
+                        expr.attr, tgt_src, target, ctx, seen)
+        return _py_auth_dep_name(expr.attr)
+    if isinstance(expr, ast.Subscript):
+        return _py_alias_expr_auth(expr.value, source, file_path, ctx, seen)
+    return False
+
+
+def _py_alias_name_auth(name: str, source: str, file_path: Path | None,
+                        ctx: dict, seen: set) -> bool:
+    key = (str(file_path.resolve()) if file_path is not None else "<mem>",
+           name)
+    if key in seen:
+        return False
+    seen.add(key)
+    _tree, defs, syms, mods, _s, _f = _py_alias_module_data(
+        source, file_path, ctx)
+    if name in defs:
+        return _py_alias_expr_auth(defs[name], source, file_path, ctx, seen)
+    if name in syms:
+        level, mod, orig = syms[name]
+        target = _py_alias_module_path(
+            level, mod, file_path, ctx["root"], ctx["repo_root"])
+        if target is None:
+            # `from pkg import module` 形态：尝试按子模块文件解析
+            sub = f"{mod}.{orig}" if mod else orig
+            target = _py_alias_module_path(
+                level, sub, file_path, ctx["root"], ctx["repo_root"])
+        tgt_src = _py_alias_read_file(target, ctx)
+        if target is not None and tgt_src is not None:
+            return _py_alias_name_auth(orig, tgt_src, target, ctx, seen)
+        return False
+    if name in mods:
+        return False
+    return _py_auth_dep_name(name)
+
+
+def _py_service_root(repo_root: Path | None, rel_file: str) -> Path | None:
+    """M541：定位 record 所在子服务根（向上找首个定义 ASGI app 的入口）。"""
+    if repo_root is None:
+        return None
+    try:
+        root = Path(repo_root).resolve()
+        cur = (root / str(rel_file or "")).resolve().parent
+    except OSError:
+        return root
+    for _ in range(6):
+        if root != cur and root not in cur.parents:
+            break
+        for entry_name in ("app.py", "main.py"):
+            f = cur / entry_name
+            if not f.is_file():
+                continue
+            try:
+                src = f.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if _py_defines_asgi_app(src):
+                return cur
+        if cur == root:
+            break
+        cur = cur.parent
+    return root
+
+
+def _py_alias_ctx(repo_root: Path | None, rel_file: str) -> dict:
+    root = _py_service_root(repo_root, rel_file)
+    rr = None
+    if repo_root is not None:
+        try:
+            rr = Path(repo_root).resolve()
+        except OSError:
+            rr = None
+    file_path = None
+    if repo_root is not None and rel_file:
+        try:
+            file_path = (Path(repo_root) / str(rel_file)).resolve()
+        except OSError:
+            file_path = None
+    return {"root": root, "repo_root": rr, "file": file_path,
+            "info": {}, "src": {}}
+
+
+def _py_handler_decorator_auth_dep(source: str, handler: str,
+                                   file_path: Path | None, ctx: dict) -> bool:
+    """M541：解析 handler 路由装饰器 `dependencies=<别名/列表/Depends>`。"""
+    tree = _py_ast(source)
+    if tree is None or not handler:
+        return False
+    for node in ast.walk(tree):
+        if not (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.name == handler):
+            continue
+        for dec in node.decorator_list:
+            if not isinstance(dec, ast.Call):
+                continue
+            for kw in dec.keywords:
+                if kw.arg != "dependencies":
+                    continue
+                if _py_alias_expr_auth(kw.value, source, file_path, ctx,
+                                       set()):
+                    return True
+        return False
+    return False
+
+
+def _py_router_guard_vars(source: str, repo_root: Path | None = None,
+                          rel_file: str | None = None) -> set[str]:
     """M537：AST 解析同文件 `router = APIRouter(dependencies=[Depends(...)])`。
 
+    M541：同时解析模块级依赖别名（ADMIN_ONLY = Depends(...) /
+    ADMIN_ONLY = [Depends(...)] / ADMIN_ONLY = require_admin），传入
+    repo_root/rel_file 时可跨模块解析同子服务内 import 的别名。
     注释/字符串里的 Depends 不算；依赖名走 `_py_auth_dep_name` 的严格白名单。
     """
     tree = _py_ast(source)
     if tree is None:
         return set()
+    if repo_root is not None and rel_file:
+        ctx = _py_alias_ctx(repo_root, rel_file)
+        file_path = ctx.get("file")
+    else:
+        ctx = {"root": None, "repo_root": None, "file": None,
+               "info": {}, "src": {}}
+        file_path = None
     out: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign):
@@ -550,29 +816,10 @@ def _py_router_guard_vars(source: str) -> set[str]:
             continue
         dep = next((kw for kw in value.keywords
                     if kw.arg == "dependencies"), None)
-        if dep is None or not isinstance(dep.value,
-                                         (ast.List, ast.Tuple, ast.Set)):
+        if dep is None:
             continue
-        guarded = False
-        for elt in dep.value.elts:
-            if not isinstance(elt, ast.Call):
-                continue
-            ef = elt.func
-            if not ((isinstance(ef, ast.Name) and ef.id == "Depends")
-                    or (isinstance(ef, ast.Attribute) and ef.attr == "Depends")):
-                continue
-            if not elt.args:
-                continue
-            arg = elt.args[0]
-            if isinstance(arg, ast.Name):
-                depname = arg.id
-            elif isinstance(arg, ast.Attribute):
-                depname = arg.attr
-            else:
-                depname = ast.unparse(arg)
-            if _py_auth_dep_name(depname):
-                guarded = True
-                break
+        guarded = _py_alias_expr_auth(
+            dep.value, source, file_path, ctx, set())
         if guarded:
             for t in targets:
                 if isinstance(t, ast.Name):
@@ -600,11 +847,15 @@ def _py_router_decorated_with_guard(source: str, handler: str,
     return False
 
 
-def _py_authz_guard_present(source: str, body: str) -> bool:
+def _py_authz_guard_present(source: str, body: str,
+                            repo_root: Path | None = None,
+                            rel_file: str | None = None) -> bool:
     """M449：FastAPI Depends(...) / WS token 鉴权 / 显式 verify_* 守卫。
 
     M537：补路由级 `APIRouter(dependencies=[Depends(get_current_user)])`；
     AST 只认明确鉴权依赖；只把该 guarded router 装饰的入口视为带守卫。
+    M541：解析路由装饰器 `dependencies=<模块级别名>`（含跨模块 import），
+    别名最终指向鉴权依赖才认；注释/字符串里的 dependencies= 不算。
     """
     for m in re.finditer(r"Depends\s*\(\s*(\w+)", body):
         if _py_auth_dep_name(m.group(1)):
@@ -614,12 +865,23 @@ def _py_authz_guard_present(source: str, body: str) -> bool:
     if re.search(r"\b(?:verify|require|check)_(?:auth|token|jwt|session|"
                  r"user|admin|permission|principal)\w*\s*\(", body, re.I):
         return True
-    router_guards = _py_router_guard_vars(source)
-    if router_guards:
-        dm = re.search(r"(?:async\s+)?def\s+(\w+)\s*\(", body or "")
-        if dm and _py_router_decorated_with_guard(
-                source, dm.group(1), router_guards):
-            return True
+    dm = re.search(r"(?:async\s+)?def\s+(\w+)\s*\(", body or "")
+    handler = dm.group(1) if dm else ""
+    router_guards = _py_router_guard_vars(source, repo_root, rel_file)
+    if router_guards and dm and _py_router_decorated_with_guard(
+            source, handler, router_guards):
+        return True
+    if handler:
+        if repo_root is not None and rel_file:
+            ctx = _py_alias_ctx(repo_root, rel_file)
+            if _py_handler_decorator_auth_dep(
+                    source, handler, ctx.get("file"), ctx):
+                return True
+        else:
+            ctx = {"root": None, "repo_root": None, "file": None,
+                   "info": {}, "src": {}}
+            if _py_handler_decorator_auth_dep(source, handler, None, ctx):
+                return True
     return False
 
 
@@ -1725,7 +1987,10 @@ def _mw_impl_is_fail_closed(service_dir: Path, app_src: str, mw_name: str) -> bo
             pass
     mw_dir = service_dir / "middleware"
     if mw_dir.is_dir():
-        for p in sorted(mw_dir.glob("*.py"))[:20]:
+        for p in sorted(mw_dir.rglob("*.py"))[:50]:
+            if not p.is_file() or any(
+                    part in _SCAN_SKIP_DIRS for part in p.parts):
+                continue
             try:
                 candidates.append(p.read_text(encoding="utf-8",
                                               errors="ignore"))
@@ -1779,18 +2044,223 @@ def _py_defines_asgi_app(src: str) -> bool:
     return False
 
 
+def _py_func_snippet_no_doc(node) -> str:
+    """M541：函数 AST 片段（去掉首条文档串，避免字符串冒充拦截逻辑）。"""
+    body = getattr(node, "body", None)
+    saved = None
+    if (isinstance(body, list) and body
+            and isinstance(body[0], ast.Expr)
+            and isinstance(body[0].value, ast.Constant)
+            and isinstance(body[0].value.value, str)):
+        saved = body.pop(0)
+    try:
+        return ast.unparse(node)
+    except Exception:                                         # noqa: BLE001
+        return ""
+    finally:
+        if saved is not None:
+            body.insert(0, saved)
+
+
+def _py_is_http_middleware_decorator(dec) -> bool:
+    """M541：识别 `@<app>.middleware("http")` 装饰器（AST，忽略注释/字符串）。"""
+    if not isinstance(dec, ast.Call):
+        return False
+    f = dec.func
+    if not (isinstance(f, ast.Attribute) and f.attr == "middleware"):
+        return False
+    if not isinstance(f.value, (ast.Name, ast.Attribute)):
+        return False
+    arg = None
+    if dec.args:
+        arg = dec.args[0]
+    else:
+        for kw in dec.keywords:
+            if kw.arg in ("middleware_type", "type", "kind"):
+                arg = kw.value
+                break
+    return (isinstance(arg, ast.Constant)
+            and isinstance(arg.value, str)
+            and arg.value.strip().lower() == "http")
+
+
+def _py_func_has_http_reject(node) -> bool:
+    """M541：函数体 AST 内是否有真实 401/403 状态码（字符串里的数字不算）。"""
+    for n in ast.walk(node):
+        if (isinstance(n, ast.Constant) and isinstance(n.value, int)
+                and not isinstance(n.value, bool)
+                and n.value in (401, 403)):
+            return True
+        if (isinstance(n, ast.Attribute)
+                and ("401" in n.attr or "403" in n.attr)):
+            return True
+    return False
+
+
+def _py_decorated_http_mw_fail_closed(node) -> bool:
+    """M541：被 @app.middleware("http") 装饰的函数体必须含 401/403 + 凭据校验。"""
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return False
+    if not any(_py_is_http_middleware_decorator(d)
+               for d in node.decorator_list):
+        return False
+    if not _py_func_has_http_reject(node):
+        return False
+    snippet = _py_func_snippet_no_doc(node)
+    return bool(_PY_MW_CHECK_RE.search(snippet))
+
+
+def _py_app_level_auth_dependencies(app_src: str, app_file: Path,
+                                    service_dir: Path,
+                                    repo_root: Path | None) -> bool:
+    """M541：识别 `FastAPI(dependencies=[Depends(require_session_access)])`。"""
+    tree = _py_ast(app_src)
+    if tree is None:
+        return False
+    ctx = {"root": service_dir, "repo_root": repo_root, "file": app_file,
+           "info": {}, "src": {}}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        f = node.func
+        is_asgi = ((isinstance(f, ast.Name)
+                    and f.id in _PY_ASGI_APP_FACTORIES)
+                   or (isinstance(f, ast.Attribute)
+                       and f.attr in _PY_ASGI_APP_FACTORIES))
+        if not is_asgi:
+            continue
+        for kw in node.keywords:
+            if kw.arg != "dependencies":
+                continue
+            if _py_alias_expr_auth(kw.value, app_src, app_file, ctx, set()):
+                return True
+    return False
+
+
+def _py_app_called_names(source: str) -> set[str]:
+    tree = _py_ast(source)
+    if tree is None:
+        return set()
+    out: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        f = node.func
+        if isinstance(f, ast.Name):
+            out.add(f.id)
+        elif isinstance(f, ast.Attribute):
+            out.add(f.attr)
+    return out
+
+
+def _py_app_import_files(app_src: str, app_file: Path,
+                         service_dir: Path) -> list[Path]:
+    """M541：从 app 入口 import 解析候选安装模块（限制在子服务边界内）。"""
+    tree = _py_ast(app_src)
+    if tree is None:
+        return []
+    out: list[Path] = []
+
+    def _add(p: Path | None) -> None:
+        if p is not None and p.is_file() and p not in out:
+            out.append(p)
+
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            level = int(node.level or 0)
+            _add(_py_alias_module_path(level, mod, app_file, service_dir, None))
+            for alias in node.names:
+                sub = f"{mod}.{alias.name}" if mod else alias.name
+                _add(_py_alias_module_path(
+                    level, sub, app_file, service_dir, None))
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                _add(_py_alias_module_path(
+                    0, alias.name, app_file, service_dir, None))
+    return out
+
+
+def _py_decorator_auth_middleware(service_dir: Path, app_file: Path,
+                                  app_src: str) -> bool:
+    """M541：识别 @<app>.middleware("http") 注册的 fail-closed 鉴权中间件。
+
+    覆盖两种合法形态：① app.py 顶层直接装饰注册；② app 入口调用
+    install_*() 安装函数，安装函数体内用装饰器注册鉴权中间件。
+    只扫描当前子服务边界内的文件；装饰器与函数体均走 AST。
+    """
+    tree = _py_ast(app_src)
+    if tree is None:
+        return False
+    for node in tree.body:
+        if _py_decorated_http_mw_fail_closed(node):
+            return True
+    called = _py_app_called_names(app_src)
+    if not called:
+        return False
+    _defs, syms, _mods = _py_module_index(app_src, tree)
+    for local, (_level, _mod, orig) in syms.items():
+        if local in called:
+            called.add(orig)
+    candidates: list[Path] = [app_file]
+    candidates.extend(_py_app_import_files(app_src, app_file, service_dir))
+    for extra in (service_dir / "middleware.py",):
+        if extra.is_file() and extra not in candidates:
+            candidates.append(extra)
+    mw_dir = service_dir / "middleware"
+    if mw_dir.is_dir():
+        for p in sorted(mw_dir.rglob("*.py"))[:50]:
+            if (p.is_file() and p not in candidates
+                    and not any(part in _SCAN_SKIP_DIRS for part in p.parts)):
+                candidates.append(p)
+    for path in candidates:
+        try:
+            rp = path.resolve()
+            sr = service_dir.resolve()
+            if rp != sr and sr not in rp.parents:
+                continue
+        except OSError:
+            continue
+        if path == app_file:
+            src, mod_tree = app_src, tree
+        else:
+            try:
+                src = path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            mod_tree = _py_ast(src)
+        if mod_tree is None:
+            continue
+        for node in ast.walk(mod_tree):
+            if not (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and node.name in called):
+                continue
+            for inner in ast.walk(node):
+                if inner is node:
+                    continue
+                if _py_decorated_http_mw_fail_closed(inner):
+                    return True
+    return False
+
+
 def _mw_dependency_fingerprint(service_dir: Path) -> tuple[tuple[str, int], ...]:
-    """middleware.py 与 middleware/*.py 的 (name, mtime_ns) 指纹。"""
+    """middleware.py 与 middleware/**/*.py 的 (name, mtime_ns) 指纹。"""
     paths: list[Path] = []
     mw_file = service_dir / "middleware.py"
     if mw_file.is_file():
         paths.append(mw_file)
     mw_dir = service_dir / "middleware"
     if mw_dir.is_dir():
-        paths.extend(p for p in sorted(mw_dir.glob("*.py"))[:20]
-                     if p.is_file())
+        paths.extend(p for p in sorted(mw_dir.rglob("*.py"))[:50]
+                     if p.is_file()
+                     and not any(part in _SCAN_SKIP_DIRS
+                                 for part in p.parts))
     items: list[tuple[str, int]] = []
+    uniq: set[Path] = set()
     for p in paths:
+        if p in uniq:
+            continue
+        uniq.add(p)
         try:
             items.append((p.relative_to(service_dir).as_posix(),
                           p.stat().st_mtime_ns))
@@ -1846,14 +2316,21 @@ def _py_app_auth_middleware(repo_root: Path | None, rel_file: str) -> bool:
                 continue
             boundary = _py_defines_asgi_app(app_src)
             found = False
-            for mw_name in _py_registered_middleware_names(app_src):
-                if _PY_NON_AUTH_MW_RE.search(mw_name):
-                    continue
-                if not _PY_AUTH_MW_NAME_RE.search(mw_name):
-                    continue
-                if _mw_impl_is_fail_closed(cur, app_src, mw_name):
-                    found = True
-                    break
+            if _py_app_level_auth_dependencies(
+                    app_src, app_file, cur, root):
+                found = True
+            if not found:
+                for mw_name in _py_registered_middleware_names(app_src):
+                    if _PY_NON_AUTH_MW_RE.search(mw_name):
+                        continue
+                    if not _PY_AUTH_MW_NAME_RE.search(mw_name):
+                        continue
+                    if _mw_impl_is_fail_closed(cur, app_src, mw_name):
+                        found = True
+                        break
+            if not found:
+                found = _py_decorator_auth_middleware(
+                    cur, app_file, app_src)
             _PY_APP_AUTH_MW_CACHE[key] = (boundary, found)
             if found:
                 return True
@@ -1940,7 +2417,9 @@ def classify(record: dict, repo_root: Path | None = None) -> dict:
     # M449：FastAPI Depends(...) / WS token 鉴权 / 显式 verify_* 守卫。
     if (record.get("category") == "authz" and file.endswith(".py")):
         _psrc = _read(repo_root, str(record.get("file") or ""))
-        if _psrc and _py_authz_guard_present(_psrc, _ws_handler_block(_psrc, unit)):
+        if _psrc and _py_authz_guard_present(
+                _psrc, _ws_handler_block(_psrc, unit), repo_root,
+                str(record.get("file") or "")):
             return {"blocked": True, "code": AUTHZ_CLASS_OR_BASE_GUARD,
                     "reason": ("入口挂有 Depends(...) 鉴权依赖 / WS token 校验 / "
                                "显式 verify_* 守卫")}
