@@ -622,6 +622,19 @@ def compute_needs_review(records: list[dict],
     if incomplete > 0:
         reasons.append(f"查重不完整={incomplete}")
 
+    # M540：零实扫退化门标 —— 候选 > 0 但实扫 = 0 且非全冷却免扫（尤其是
+    # offline_seed 无缓存全跳过）时，绝不能静默归档为"无需人工复核"。
+    candidates = int(daily.get("candidates") or 0)
+    scanned = int(daily.get("scanned") or 0)
+    skipped = int(daily.get("skipped") or 0)
+    cooldown_skipped = int(daily.get("cooldown_skipped") or 0)
+    scout_source = str(daily.get("scout_source") or "")
+    if (candidates > 0 and scanned == 0 and failed == 0
+            and (scout_source == "offline_seed"
+                 or skipped > cooldown_skipped)):
+        src_tag = f"{scout_source}," if scout_source else ""
+        reasons.append(f"零实扫({src_tag}skipped={skipped})")
+
     return {"needs_review": bool(reasons), "reasons": reasons}
 
 

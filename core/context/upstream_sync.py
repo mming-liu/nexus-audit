@@ -16,6 +16,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import stat
 import subprocess
 import time
 from pathlib import Path
@@ -25,6 +26,28 @@ CACHE_ROOT = ROOT / ".cache" / "upstream"
 
 _SLUG_RE = re.compile(r"github\.com[:/]+([^/]+)/([^/#?]+?)(?:\.git)?$", re.I)
 _REPAIR_MARK_RE = re.compile(r"\b(?:GHSA-[0-9A-Za-z-]{8,}|CVE-\d{4}-\d{4,})\b")
+# M540：瞬时 TLS/代理断流特征（命中时 clone 允许短退避重试 1 次）。
+# M540 复审修复：禁止裸匹配 SSL/TLS（仓名/URL 含 ssl/tls 的 404/超时会误重试），
+# 锚定真实握手/传输错误短语；TimeoutExpired 另由辅助函数显式排除。
+_TRANSIENT_SSL_CLONE_RE = re.compile(
+    r"SSL_connect|SSL routines|SSL certificate|TLS connect|"
+    r"OpenSSL SSL_|error:0A000126|UNEXPECTED_EOF|Connection reset|"
+    r"Recv failure|GnuTLS|schannel",
+    re.I,
+)
+_CLONE_RETRY_SLEEP = 2.0
+
+
+def _is_transient_ssl_clone_error(out: str, slug: str = "",
+                                  dest: object = "") -> bool:
+    """仅真实 TLS 握手/传输断流算瞬时；超时与 URL/dest 路径本身不算。"""
+    text = out or ""
+    if "TimeoutExpired" in text:
+        return False
+    for token in (remote_url(slug) if slug else "", str(dest) if dest else ""):
+        if token:
+            text = text.replace(token, " ")
+    return bool(_TRANSIENT_SSL_CLONE_RE.search(text))
 
 
 def _git(args: list[str], cwd: Path | None = None,
@@ -102,6 +125,91 @@ def _current_branch(dest: Path, slug: str) -> str:
     return branch if branch and branch != "HEAD" else default_branch(slug)
 
 
+def _is_link_or_junction(path: str | os.PathLike) -> bool:
+    """是否为符号链接或 Windows junction（不可解引用删除/改权限）。"""
+    try:
+        if os.path.islink(path):
+            return True
+        isjunction = getattr(os.path, "isjunction", None)
+        return bool(isjunction(path)) if isjunction else False
+    except OSError:
+        return True
+
+
+def _unlink_link_entry(path: str | os.PathLike) -> None:
+    """只拆除链接/junction 本身，绝不递归进入被指向目录。"""
+    try:
+        os.rmdir(path)
+        return
+    except OSError:
+        pass
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _cleanup_clone_dir(dest: Path, dest_root: Path) -> bool:
+    """M540：清理本次 sync_repo 在 dest_root 下创建的部分克隆目录。
+
+    Windows 下 git 把 .git/objects/pack/* 标为只读，`shutil.rmtree(...,
+    ignore_errors=True)` 会静默失败，重试 clone 随即撞上 destination exists
+    （M401 同源问题，daily_hunt._force_rmtree 已处理缓存驱逐，但同步路径
+    漏了）。仅在目标确属 dest_root 的直接子目录时才删除，并先把只读位
+    改回可写；删不掉返回 False，由调用方决定后续动作。
+
+    M540 复审修复：dest 自身是 symlink/junction 直接拒绝；abspath 与 resolve
+    双重校验直接子目录；walk 前后剔除链接/junction 不下钻、不改权限，避免
+    误删同级目录或越界改写外部只读位。
+    """
+    dest_abs = os.path.abspath(os.fspath(dest))
+    root_abs = os.path.abspath(os.fspath(dest_root))
+    if _is_link_or_junction(dest_abs):
+        return False
+    if dest_abs == root_abs or os.path.dirname(dest_abs) != root_abs:
+        return False
+    try:
+        root = dest_root.resolve()
+        target = dest.resolve()
+    except OSError:
+        return False
+    if target == root or root not in target.parents or target.parent != root:
+        return False
+    try:
+        # 先恢复目标自身权限，POSIX 下顶层目录缺 r/x 时 os.walk 才能进入。
+        try:
+            os.chmod(target, stat.S_IRWXU)
+        except OSError:
+            pass
+        for base, dirs, files in os.walk(target):
+            keep_dirs: list[str] = []
+            for name in dirs:
+                full = os.path.join(base, name)
+                if _is_link_or_junction(full):
+                    # 嵌套 junction/symlink：只拆链接本身，绝不下钻。
+                    _unlink_link_entry(full)
+                    continue
+                keep_dirs.append(name)
+                try:
+                    os.chmod(full, stat.S_IRWXU)
+                except OSError:
+                    pass
+            dirs[:] = keep_dirs
+            for name in files:
+                full = os.path.join(base, name)
+                if _is_link_or_junction(full):
+                    _unlink_link_entry(full)
+                    continue
+                try:
+                    os.chmod(full, stat.S_IRUSR | stat.S_IWUSR)
+                except OSError:
+                    pass
+        shutil.rmtree(target, ignore_errors=True)
+    except Exception:                                         # noqa: BLE001
+        return False
+    return not target.exists()
+
+
 def sync_repo(slug: str, dest_root: Path = CACHE_ROOT,
               depth: int = 50, clone_timeout: int = 120) -> dict:
     """轻量浅克隆/fetch 到缓存目录；返回 head_sha / branch / path（M392）。
@@ -125,10 +233,9 @@ def sync_repo(slug: str, dest_root: Path = CACHE_ROOT,
     # 上次失败残留（有目录但没有有效 .git/HEAD）先清掉，避免 clone 直接失败。
     # M401：safe-delete 钩子会按文件数阈值抛异常，清理失败不能穿透到同步流程。
     if dest.exists() and not (dest / ".git" / "HEAD").is_file():
-        try:
-            shutil.rmtree(dest, ignore_errors=True)
-        except Exception:                                     # noqa: BLE001
-            pass
+        if not _cleanup_clone_dir(dest, dest_root) and dest.exists():
+            return {"status": "UNKNOWN", "reason": "stale_cleanup_failed",
+                    "slug": slug, "branch": "", "path": str(dest)}
     if (dest / ".git").is_dir():
         branch = _current_branch(dest, slug)
         rc, out = _git(["fetch", "--depth", str(depth), "origin",
@@ -150,18 +257,41 @@ def sync_repo(slug: str, dest_root: Path = CACHE_ROOT,
             _filter_unsupported = bool(re.search(
                 r"unknown option|invalid.*filter|not support.*filter|"
                 r"unrecognized argument", out or "", re.I))
-            try:
-                shutil.rmtree(dest, ignore_errors=True)
-            except Exception:                                 # noqa: BLE001
-                pass
-            if not _filter_unsupported:
+            cleaned = _cleanup_clone_dir(dest, dest_root)
+            if not cleaned and dest.exists():
+                # M540 复审修复：清理失败不重试（二次 clone 必撞 destination
+                # exists 并覆盖原 SSL 错），保留原错并注明清理失败。
                 return {"status": "UNKNOWN",
-                        "reason": f"clone_failed: {out[-300:]}",
+                        "reason": f"clone_failed: {out[-300:]} (cleanup_failed)",
                         "slug": slug, "branch": "", "path": str(dest)}
-            rc, out = _git(["clone", "--depth", str(depth), "--single-branch",
-                            "--no-tags", remote_url(slug), str(dest)],
-                           timeout=int(clone_timeout))
+            if not _filter_unsupported:
+                # M540：瞬时 SSL/代理断流允许清理后短退避重试 1 次，避免单次抖动直接 failed。
+                if _is_transient_ssl_clone_error(out, slug, dest):
+                    if _CLONE_RETRY_SLEEP > 0:
+                        time.sleep(_CLONE_RETRY_SLEEP)
+                    rc, out = _git(
+                        ["clone", "--depth", str(depth), "--filter=blob:none",
+                         "--single-branch", "--no-tags",
+                         remote_url(slug), str(dest)],
+                        timeout=int(clone_timeout))
+                    if rc != 0:
+                        cleaned_retry = _cleanup_clone_dir(dest, dest_root)
+                        reason = f"clone_failed: {out[-300:]}"
+                        if not cleaned_retry and dest.exists():
+                            reason += " (cleanup_failed)"
+                        return {"status": "UNKNOWN", "reason": reason,
+                                "slug": slug, "branch": "", "path": str(dest)}
+                else:
+                    return {"status": "UNKNOWN",
+                            "reason": f"clone_failed: {out[-300:]}",
+                            "slug": slug, "branch": "", "path": str(dest)}
+            else:
+                rc, out = _git(["clone", "--depth", str(depth), "--single-branch",
+                                "--no-tags", remote_url(slug), str(dest)],
+                               timeout=int(clone_timeout))
         if rc != 0:
+            # M540 复审修复：--filter 不支持回退 clone 失败也必须清残。
+            _cleanup_clone_dir(dest, dest_root)
             return {"status": "UNKNOWN", "reason": f"clone_failed: {out[-300:]}",
                     "slug": slug, "branch": "", "path": str(dest)}
         branch = _current_branch(dest, slug)

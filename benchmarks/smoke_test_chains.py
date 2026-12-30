@@ -137,7 +137,11 @@ COUNTS = {"n": 0}
 # M536/M537 校准（+11：[373] 选仓非入口过滤 + [374] APIRouter/loopback/MCP）。
 # 复审补强（+4：真实仓误杀负例 / 依赖名严格化 / 注释 Depends / 多装饰器）。
 # M538/M539 校准（+11：[375] 本地清单版本回填 6 条 + [376] B 板噪音折叠 5 条）。
-TIER1_OFFLINE_BASELINE = 2342
+# M540 校准（+8：[377] SSL clone 重试 / FastAPI 鉴权中间件 / 零实扫与防覆盖）。
+# M540 复审补强（+11：P1-1 junction 拒绝不穿透 2 + P1-2 ssl/tls 不误重试 2 +
+# P1-3 清理失败不重试/回退清残 2 + P1-4 透传/注释/跨服务反例 3 +
+# P2-5 缓存按 middleware 指纹失效 1 + P2-6 daily_hunt.run 端到端根产物保护 1）。
+TIER1_OFFLINE_BASELINE = 2361
 
 
 def check(label: str, got, want) -> None:
@@ -17538,6 +17542,465 @@ check("M539：折叠不改 live_hunt_counts / 对账 / 板块 B 计数",
        f"| B（其余状态） | {len(_M539_RECS)} |" in _M539_MD,
        f"板块 B：**{len(_M539_RECS)}**" in _M539_MD),
       (len(_M539_RECS), len(_M539_RECS), 0, True, True))
+
+# ================= [377] M540：瞬时 SSL 重试 + FastAPI 鉴权中间件 + 零实扫/防覆盖 =================
+print("\n[377] M540：SSL clone 重试 / FastAPI 全局鉴权中间件 / 零实扫门标与防覆盖")
+from core.context import daily_hunt as _dh540                   # noqa: E402
+
+# 1) 瞬时 SSL clone 失败重试 1 次成功；非 SSL 错不重试
+_M540_ROOT = Path(_ws_mkdtemp("m540_"))
+_M540_CALLS = []
+
+
+def _m540_fake_git_ssl(args, cwd=None, timeout=60):
+    _M540_CALLS.append(list(args))
+    if args and args[0] == "clone":
+        if len(_M540_CALLS) == 1:
+            return 128, "fatal: unable to access: error:0A000126:SSL routines"
+        dest = Path(args[-1])
+        (dest / ".git").mkdir(parents=True, exist_ok=True)
+        (dest / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        return 0, ""
+    if args and args[0] == "rev-parse":
+        return 0, "a" * 40
+    if args and args[0] == "log":
+        return 0, "2026-12-29\n"
+    return 0, "main"
+
+
+with _mock395.patch.object(_us534, "_git", side_effect=_m540_fake_git_ssl), \
+        _mock395.patch.object(_us534, "_CLONE_RETRY_SLEEP", 0.0):
+    _M540_SYNC_OK = _us534.sync_repo("acme/ssl-retry", dest_root=_M540_ROOT / "c1")
+check("M540：瞬时 SSL clone_failed 自动重试 1 次成功",
+      (_M540_SYNC_OK.get("status"), sum(1 for c in _M540_CALLS if c and c[0] == "clone")),
+      ("OK", 2))
+
+_M540_NONSSL_CALLS = []
+
+
+def _m540_fake_git_404(args, cwd=None, timeout=60):
+    _M540_NONSSL_CALLS.append(list(args))
+    return 128, "remote: Repository not found."
+
+
+with _mock395.patch.object(_us534, "_git", side_effect=_m540_fake_git_404), \
+        _mock395.patch.object(_us534, "_CLONE_RETRY_SLEEP", 0.0):
+    _M540_SYNC_404 = _us534.sync_repo("acme/not-found", dest_root=_M540_ROOT / "c2")
+check("M540：非 SSL 错（Repository not found）不重试直接失败",
+      (_M540_SYNC_404.get("status"),
+       sum(1 for c in _M540_NONSSL_CALLS if c and c[0] == "clone")),
+      ("UNKNOWN", 1))
+
+# M540 回归：首次 clone 失败留下只读部分目录（Windows .git/objects/pack/*），
+# 重试前必须清掉，不能因 destination exists 直接失败。
+_M540_PARTIAL_ROOT = _M540_ROOT / "c3"
+_M540_PARTIAL_DEST = _M540_PARTIAL_ROOT / "acme__partial-retry"
+_M540_PARTIAL_CALLS = []
+
+
+def _m540_fake_git_partial_leftover(args, cwd=None, timeout=60):
+    _M540_PARTIAL_CALLS.append(list(args))
+    if args and args[0] == "clone":
+        if len(_M540_PARTIAL_CALLS) == 1:
+            pack_dir = _M540_PARTIAL_DEST / ".git" / "objects" / "pack"
+            pack_dir.mkdir(parents=True, exist_ok=True)
+            pack = pack_dir / "pack-leftover.pack"
+            pack.write_text("partial", encoding="utf-8")
+            _os.chmod(pack, 0o444)
+            return 128, "fatal: unable to access: error:0A000126:SSL routines"
+        if _M540_PARTIAL_DEST.exists():
+            return 128, (f"fatal: destination path '{_M540_PARTIAL_DEST}' "
+                         "already exists and is not an empty directory.")
+        (_M540_PARTIAL_DEST / ".git").mkdir(parents=True, exist_ok=True)
+        (_M540_PARTIAL_DEST / ".git" / "HEAD").write_text(
+            "ref: refs/heads/main\n", encoding="utf-8")
+        return 0, ""
+    if args and args[0] == "rev-parse":
+        return 0, "b" * 40
+    if args and args[0] == "log":
+        return 0, "2026-12-29\n"
+    return 0, "main"
+
+
+with _mock395.patch.object(_us534, "_git", side_effect=_m540_fake_git_partial_leftover), \
+        _mock395.patch.object(_us534, "_CLONE_RETRY_SLEEP", 0.0):
+    _M540_SYNC_PARTIAL = _us534.sync_repo(
+        "acme/partial-retry", dest_root=_M540_PARTIAL_ROOT)
+check("M540：首次失败留下只读部分目录后重试成功，不为 destination exists",
+      (_M540_SYNC_PARTIAL.get("status"), _M540_SYNC_PARTIAL.get("reason"),
+       len([c for c in _M540_PARTIAL_CALLS if c and c[0] == "clone"])),
+      ("OK", None, 2))
+
+# 2) FastAPI 应用级 fail-closed 鉴权中间件识别 + CORS/日志防放宽反例
+_M540_AUTH_SVC = _M540_ROOT / "svc_auth"
+(_M540_AUTH_SVC / "routers").mkdir(parents=True)
+(_M540_AUTH_SVC / "middleware").mkdir(parents=True)
+(_M540_AUTH_SVC / "app.py").write_text(
+    "from fastapi import FastAPI\n"
+    "from middleware.shared_secret import RequireStorageSharedSecretMiddleware\n"
+    "app = FastAPI()\n"
+    "app.add_middleware(RequireStorageSharedSecretMiddleware, shared_secret='x')\n",
+    encoding="utf-8")
+(_M540_AUTH_SVC / "middleware" / "shared_secret.py").write_text(
+    "import hmac\nclass RequireStorageSharedSecretMiddleware:\n"
+    "    async def __call__(self, scope, receive, send):\n"
+    "        if hmac.compare_digest(b'a', b'b'): return\n"
+    "        await send({'type': 'http.response.start', 'status': 401})\n",
+    encoding="utf-8")
+(_M540_AUTH_SVC / "routers" / "agents.py").write_text(
+    "from fastapi import APIRouter\nrouter = APIRouter()\n"
+    "@router.delete('/{agent_id}')\nasync def delete_agent(agent_id: str):\n    return {'ok': True}\n",
+    encoding="utf-8")
+check("M540：FastAPI 全局 fail-closed 鉴权中间件归 AUTHZ_CLASS_OR_BASE_GUARD",
+      wild_noise.classify(
+          {"category": "authz", "unit": "delete_agent",
+           "file": "routers/agents.py"}, _M540_AUTH_SVC).get("code"),
+      wild_noise.AUTHZ_CLASS_OR_BASE_GUARD)
+
+_M540_CORS_SVC = _M540_ROOT / "svc_cors"
+(_M540_CORS_SVC / "routers").mkdir(parents=True)
+(_M540_CORS_SVC / "app.py").write_text(
+    "from fastapi import FastAPI\n"
+    "from fastapi.middleware.cors import CORSMiddleware\n"
+    "class LoggingMiddleware:\n"
+    "    async def __call__(self, scope, receive, send):\n"
+    "        await self.app(scope, receive, send)\n"
+    "app = FastAPI()\n"
+    "app.add_middleware(CORSMiddleware, allow_origins=['*'])\n"
+    "app.add_middleware(LoggingMiddleware)\n",
+    encoding="utf-8")
+(_M540_CORS_SVC / "routers" / "agents.py").write_text(
+    "from fastapi import APIRouter\nrouter = APIRouter()\n"
+    "@router.delete('/{agent_id}')\nasync def delete_agent(agent_id: str):\n    return {'ok': True}\n",
+    encoding="utf-8")
+check("M540：仅 CORS/Logging 中间件不得降噪（防放宽）",
+      wild_noise.classify(
+          {"category": "authz", "unit": "delete_agent",
+           "file": "routers/agents.py"}, _M540_CORS_SVC).get("blocked"),
+      False)
+
+# 3) 零实扫强制 needs_review=True + 全冷却反例 + 离线空转防覆盖同日根产物
+_M540_ZERO_REV = _lhr360.compute_needs_review(
+    [], {"candidates": 6, "scanned": 0, "skipped": 6, "failed": 0,
+         "cooldown_skipped": 0, "scout_source": "offline_seed"})
+_M540_COOL_REV = _lhr360.compute_needs_review(
+    [], {"candidates": 6, "scanned": 0, "skipped": 6, "failed": 0,
+         "cooldown_skipped": 6, "scout_source": "github_search"})
+check("M540：offline_seed 零实扫强制 needs_review=True；全冷却免扫仍 False",
+      (_M540_ZERO_REV["needs_review"],
+       any("零实扫" in r for r in _M540_ZERO_REV["reasons"]),
+       _M540_COOL_REV["needs_review"]),
+      (True, True, False))
+
+_M540_ROOT_JSON = _M540_ROOT / "daily_hunt.json"
+_M540_ROOT_JSON.write_text(
+    _json360.dumps({
+        "generated_at": "2026-12-28 09:02:48",
+        "summary": {"needs_review": True, "needs_review_reasons": ["failed=8"]},
+        "daily": {"scanned": 0, "failed": 8},
+    }),
+    encoding="utf-8")
+check("M540：同日已有 needs_review=True 时，offline+scanned=0 必须保护根产物",
+      _dh540._should_preserve_root(
+          _M540_ROOT_JSON, today="2026-12-28", offline=True, scanned=0),
+      True)
+check("M540：非同日或在线扫描（offline=False）允许正常更新根产物",
+      (_dh540._should_preserve_root(
+           _M540_ROOT_JSON, today="2026-12-29", offline=True, scanned=0),
+       _dh540._should_preserve_root(
+           _M540_ROOT_JSON, today="2026-12-28", offline=False, scanned=0)),
+      (False, False))
+
+# M540 复审补强：P1-1 junction 拒绝不穿透 / P1-2 ssl/tls 仓名不误重试 /
+# P1-3 清理失败不重试与回退失败清残 / P1-4 透传·注释·跨服务不误压 /
+# P2-5 缓存随 middleware 指纹失效 / P2-6 daily_hunt.run 端到端根产物保护。
+
+
+def _m540_make_dir_link(link: Path, target: Path) -> bool:
+    try:
+        if sys.platform == "win32":
+            r = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace")
+            return r.returncode == 0
+        _os.symlink(str(target), str(link), target_is_directory=True)
+        return True
+    except Exception:                                     # noqa: BLE001
+        return False
+
+
+# P1-1a：同级 junction 指向兄弟缓存仓 → 直接拒绝，不误删被指向目录
+_M540_J_ROOT = _M540_ROOT / "junction_root"
+_M540_J_ROOT.mkdir(parents=True)
+_M540_VICTIM = _M540_J_ROOT / "victim_repo"
+_M540_VICTIM.mkdir()
+(_M540_VICTIM / "keep.txt").write_text("keep", encoding="utf-8")
+_M540_EVIL_JUNC = _M540_J_ROOT / "evil_slug"
+_M540_J_MADE = _m540_make_dir_link(_M540_EVIL_JUNC, _M540_VICTIM)
+_M540_J_RET = _us534._cleanup_clone_dir(_M540_EVIL_JUNC, _M540_J_ROOT)
+try:
+    _os.rmdir(_M540_EVIL_JUNC)
+except OSError:
+    pass
+check("M540 复审 P1-1：dest 自身是 junction/symlink 直接拒绝且不误删同级目录",
+      (_M540_J_MADE, _M540_J_RET, _M540_VICTIM.is_dir(),
+       (_M540_VICTIM / "keep.txt").is_file()),
+      (True, False, True, True))
+
+# P1-1b：克隆目录内嵌套 junction → 不下钻、不改写外部只读文件权限
+_M540_N_ROOT = _M540_ROOT / "nested_root"
+_M540_N_ROOT.mkdir(parents=True)
+_M540_N_CLONE = _M540_N_ROOT / "clone_repo"
+_M540_N_CLONE.mkdir()
+_M540_N_OUT = _M540_ROOT / "outside_nested"
+_M540_N_OUT.mkdir()
+_M540_N_OUT_FILE = _M540_N_OUT / "readonly.txt"
+_M540_N_OUT_FILE.write_text("ro", encoding="utf-8")
+_os.chmod(_M540_N_OUT_FILE, 0o444)
+_M540_N_SUBJ = _M540_N_CLONE / "sub_junc"
+_M540_N_MADE = _m540_make_dir_link(_M540_N_SUBJ, _M540_N_OUT)
+_M540_N_RET = _us534._cleanup_clone_dir(_M540_N_CLONE, _M540_N_ROOT)
+check("M540 复审 P1-1：嵌套 junction 不被 os.walk 穿透改写外部只读文件",
+      (_M540_N_MADE, _M540_N_RET, _M540_N_CLONE.exists(),
+       _M540_N_OUT_FILE.is_file(),
+       bool(_os.stat(_M540_N_OUT_FILE).st_mode & 0o200)),
+      (True, True, False, True, False))
+
+# P1-2：仓名/URL 含 ssl/tls 的 404 与 TimeoutExpired 均不得误重试
+_M540_SSL_404_CALLS = []
+
+
+def _m540_fake_git_ssl_404(args, cwd=None, timeout=60):
+    _M540_SSL_404_CALLS.append(list(args))
+    return 128, ("fatal: unable to access "
+                 "'https://github.com/openssl/openssl.git/': "
+                 "The requested URL returned error: 404")
+
+
+with _mock395.patch.object(_us534, "_git", side_effect=_m540_fake_git_ssl_404), \
+        _mock395.patch.object(_us534, "_CLONE_RETRY_SLEEP", 0.0):
+    _M540_SSL_404 = _us534.sync_repo(
+        "openssl/openssl", dest_root=_M540_ROOT / "ssl404")
+check("M540 复审 P1-2：仓名含 ssl 的 404 不误重试（clone 1 次）",
+      (_M540_SSL_404.get("status"),
+       sum(1 for c in _M540_SSL_404_CALLS if c and c[0] == "clone")),
+      ("UNKNOWN", 1))
+
+_M540_SSL_TO_CALLS = []
+
+
+def _m540_fake_git_ssl_timeout(args, cwd=None, timeout=60):
+    _M540_SSL_TO_CALLS.append(list(args))
+    return 1, ("TimeoutExpired: Command '['git', 'clone', "
+               "'https://github.com/acme/tls-proxy.git']' timed out "
+               "after 120 seconds")
+
+
+with _mock395.patch.object(_us534, "_git", side_effect=_m540_fake_git_ssl_timeout), \
+        _mock395.patch.object(_us534, "_CLONE_RETRY_SLEEP", 0.0):
+    _M540_SSL_TO = _us534.sync_repo(
+        "acme/tls-proxy", dest_root=_M540_ROOT / "tlstimeout")
+check("M540 复审 P1-2：仓名含 tls 的 TimeoutExpired 不误重试（clone 1 次）",
+      (_M540_SSL_TO.get("status"),
+       sum(1 for c in _M540_SSL_TO_CALLS if c and c[0] == "clone")),
+      ("UNKNOWN", 1))
+
+# P1-3a：清理返回 False 且目录仍在 → 不重试，保留原 SSL 错并注明清理失败
+_M540_CLEAN_FAIL_CALLS = []
+
+
+def _m540_fake_git_clean_fail(args, cwd=None, timeout=60):
+    _M540_CLEAN_FAIL_CALLS.append(list(args))
+    if args and args[0] == "clone":
+        d = Path(args[-1])
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "leftover.txt").write_text("x", encoding="utf-8")
+        return 128, "fatal: unable to access: error:0A000126:SSL routines"
+    return 0, ""
+
+
+with _mock395.patch.object(_us534, "_git", side_effect=_m540_fake_git_clean_fail), \
+        _mock395.patch.object(_us534, "_cleanup_clone_dir", return_value=False), \
+        _mock395.patch.object(_us534, "_CLONE_RETRY_SLEEP", 0.0):
+    _M540_CLEAN_FAIL = _us534.sync_repo(
+        "acme/clean-fail", dest_root=_M540_ROOT / "clean_fail_root")
+_M540_CLEAN_FAIL_REASON = str(_M540_CLEAN_FAIL.get("reason") or "")
+check("M540 复审 P1-3：清理失败不重试，保留原 SSL 错并注明 cleanup_failed",
+      (_M540_CLEAN_FAIL.get("status"),
+       sum(1 for c in _M540_CLEAN_FAIL_CALLS if c and c[0] == "clone"),
+       "SSL" in _M540_CLEAN_FAIL_REASON,
+       "cleanup_failed" in _M540_CLEAN_FAIL_REASON),
+      ("UNKNOWN", 1, True, True))
+
+# P1-3b：--filter 回退 clone 失败也必须清理残留目录
+_M540_FILTER_ROOT = _M540_ROOT / "filter_fallback_root"
+_M540_FILTER_CALLS = []
+
+
+def _m540_fake_git_filter_fallback(args, cwd=None, timeout=60):
+    _M540_FILTER_CALLS.append(list(args))
+    if args and args[0] == "clone":
+        d = Path(args[-1])
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "leftover.txt").write_text("x", encoding="utf-8")
+        if "--filter=blob:none" in args:
+            return 128, "error: unknown option `filter'"
+        return 128, "fatal: early EOF"
+    return 0, ""
+
+
+with _mock395.patch.object(_us534, "_git",
+                           side_effect=_m540_fake_git_filter_fallback), \
+        _mock395.patch.object(_us534, "_CLONE_RETRY_SLEEP", 0.0):
+    _M540_FILTER_FAIL = _us534.sync_repo(
+        "acme/filter-fallback", dest_root=_M540_FILTER_ROOT)
+check("M540 复审 P1-3：--filter 回退失败后残留目录被清理",
+      (_M540_FILTER_FAIL.get("status"),
+       sum(1 for c in _M540_FILTER_CALLS if c and c[0] == "clone"),
+       (_M540_FILTER_ROOT / "acme__filter-fallback").exists()),
+      ("UNKNOWN", 2, False))
+
+# P1-4a：透传型鉴权命名中间件 + 同文件 /login 返回 401 不得误压真 authz
+_M540_H4A = _M540_ROOT / "h4a"
+(_M540_H4A / "routers").mkdir(parents=True)
+(_M540_H4A / "app.py").write_text(
+    "from fastapi import FastAPI\n"
+    "class AuthContextMiddleware:\n"
+    "    async def __call__(self, scope, receive, send):\n"
+    "        await self.app(scope, receive, send)\n"
+    "app = FastAPI()\n"
+    "app.add_middleware(AuthContextMiddleware)\n"
+    "@app.post('/login')\n"
+    "def login():\n"
+    "    return {'status': 401, 'token': 'x'}\n", encoding="utf-8")
+(_M540_H4A / "routers" / "users.py").write_text(
+    "def delete_user(user_id):\n    return {'ok': True}\n", encoding="utf-8")
+_M540_H4A_RES = wild_noise.classify(
+    {"category": "authz", "unit": "delete_user",
+     "file": "routers/users.py"}, _M540_H4A)
+check("M540 复审 P1-4：透传中间件 + 同文件 /login 401 不整文件误压",
+      _M540_H4A_RES.get("blocked"), False)
+
+# P1-4b：注释掉的 add_middleware 不得触发降噪
+_M540_H4B = _M540_ROOT / "h4b"
+(_M540_H4B / "routers").mkdir(parents=True)
+(_M540_H4B / "app.py").write_text(
+    "from fastapi import FastAPI\n"
+    "class RequireAuthMiddleware:\n"
+    "    async def __call__(self, scope, receive, send):\n"
+    "        if not hmac.compare_digest('a', 'b'):\n"
+    "            await send({'type': 'http.response.start', 'status': 401})\n"
+    "app = FastAPI()\n"
+    "# app.add_middleware(RequireAuthMiddleware)\n", encoding="utf-8")
+(_M540_H4B / "routers" / "users.py").write_text(
+    "def delete_user(user_id):\n    return {'ok': True}\n", encoding="utf-8")
+_M540_H4B_RES = wild_noise.classify(
+    {"category": "authz", "unit": "delete_user",
+     "file": "routers/users.py"}, _M540_H4B)
+check("M540 复审 P1-4：注释掉的 add_middleware 不走 AST 匹配、不误压",
+      _M540_H4B_RES.get("blocked"), False)
+
+# P1-4c：Monorepo 子服务自身无鉴权中间件 → 不得穿透到仓库根 main.py
+_M540_H4C = _M540_ROOT / "h4c"
+_M540_H4C_PUB = _M540_H4C / "services" / "public_api"
+(_M540_H4C_PUB / "routers").mkdir(parents=True)
+(_M540_H4C / "main.py").write_text(
+    "from fastapi import FastAPI\n"
+    "class RequireAuthMiddleware:\n"
+    "    async def __call__(self, scope, receive, send):\n"
+    "        if not hmac.compare_digest('a', 'b'):\n"
+    "            await send({'type': 'http.response.start', 'status': 401})\n"
+    "app = FastAPI()\n"
+    "app.add_middleware(RequireAuthMiddleware)\n", encoding="utf-8")
+(_M540_H4C_PUB / "app.py").write_text(
+    "from fastapi import FastAPI\n"
+    "from fastapi.middleware.cors import CORSMiddleware\n"
+    "app = FastAPI()\n"
+    "app.add_middleware(CORSMiddleware, allow_origins=['*'])\n",
+    encoding="utf-8")
+(_M540_H4C_PUB / "routers" / "items.py").write_text(
+    "def delete_item(item_id):\n    return {'ok': True}\n", encoding="utf-8")
+_M540_H4C_RES = wild_noise.classify(
+    {"category": "authz", "unit": "delete_item",
+     "file": "services/public_api/routers/items.py"}, _M540_H4C)
+check("M540 复审 P1-4：Monorepo 跨子服务不穿透根 main.py 鉴权中间件",
+      _M540_H4C_RES.get("blocked"), False)
+
+# P2-5：只改 middleware/*.py 实现，app.py mtime 不变也必须使缓存失效
+_M540_CACHE_SVC = _M540_ROOT / "cache_inv"
+(_M540_CACHE_SVC / "middleware").mkdir(parents=True)
+(_M540_CACHE_SVC / "routers").mkdir(parents=True)
+(_M540_CACHE_SVC / "app.py").write_text(
+    "from fastapi import FastAPI\n"
+    "from middleware.authmw import RequireAuthMiddleware\n"
+    "app = FastAPI()\n"
+    "app.add_middleware(RequireAuthMiddleware)\n", encoding="utf-8")
+_M540_MW_FILE = _M540_CACHE_SVC / "middleware" / "authmw.py"
+_M540_MW_FILE.write_text(
+    "class RequireAuthMiddleware:\n"
+    "    async def __call__(self, scope, receive, send):\n"
+    "        await self.app(scope, receive, send)\n", encoding="utf-8")
+(_M540_CACHE_SVC / "routers" / "x.py").write_text(
+    "def delete_x():\n    return 1\n", encoding="utf-8")
+_M540_CACHE_R1 = wild_noise.classify(
+    {"category": "authz", "unit": "delete_x", "file": "routers/x.py"},
+    _M540_CACHE_SVC)
+_M540_MW_FILE.write_text(
+    "import hmac\nclass RequireAuthMiddleware:\n"
+    "    async def __call__(self, scope, receive, send):\n"
+    "        if not hmac.compare_digest('a', 'b'):\n"
+    "            await send({'type': 'http.response.start', 'status': 401})\n",
+    encoding="utf-8")
+_st540 = _M540_MW_FILE.stat()
+_os.utime(_M540_MW_FILE,
+          ns=(_st540.st_atime_ns, _st540.st_mtime_ns + 2_000_000_000))
+_M540_CACHE_R2 = wild_noise.classify(
+    {"category": "authz", "unit": "delete_x", "file": "routers/x.py"},
+    _M540_CACHE_SVC)
+check("M540 复审 P2-5：middleware/*.py 改动使缓存键指纹失效并重判",
+      (_M540_CACHE_R1.get("blocked"), _M540_CACHE_R2.get("blocked"),
+       _M540_CACHE_R2.get("code")),
+      (False, True, wild_noise.AUTHZ_CLASS_OR_BASE_GUARD))
+
+# P2-6：daily_hunt.run(offline=True) 端到端根产物保护（不改根产物，落快照）
+_M540_E2E = _M540_ROOT / "e2e_preserve"
+_M540_E2E.mkdir(parents=True)
+_M540_E2E_JSON = _M540_E2E / "daily_hunt.json"
+_M540_E2E_MD = _M540_E2E / "LIVE_HUNT_REPORT.md"
+_M540_E2E_TODAY = _dh540._now()[:10]
+_M540_E2E_PREV = _json360.dumps({
+    "generated_at": _M540_E2E_TODAY + " 00:00:01",
+    "summary": {"needs_review": True, "needs_review_reasons": ["failed=1"]},
+    "daily": {"scanned": 0, "failed": 1},
+})
+_M540_E2E_JSON.write_text(_M540_E2E_PREV, encoding="utf-8")
+_M540_E2E_MD.write_text("ORIGINAL ROOT REPORT\n", encoding="utf-8")
+_M540_E2E_RUN = _dh540.run(
+    languages=["python"], limit=1, offline=True,
+    state_path=_M540_E2E / "state.json",
+    report=_M540_E2E_MD, json_path=_M540_E2E_JSON,
+    packs_dir=_M540_E2E / "packs", runs_dir=_M540_E2E / "runs",
+    cache_root=_M540_E2E / "empty_cache",
+    scout_fn=lambda **kw: {"items": [{"slug": "acme/offline-nocache"}],
+                           "source": "offline_seed"})
+_M540_E2E_SNAP = Path(str(_M540_E2E_RUN.get("run_snapshot") or ""))
+_M540_E2E_SNAP_JSON = Path(
+    str(_M540_E2E_SNAP).replace("_LIVE_HUNT_REPORT.md", "_daily_hunt.json"))
+_M540_E2E_SNAP_PRESERVED = False
+if _M540_E2E_SNAP_JSON.is_file():
+    try:
+        _M540_E2E_SNAP_PRESERVED = bool(_json360.loads(
+            _M540_E2E_SNAP_JSON.read_text(encoding="utf-8"))["daily"].get(
+                "root_preserved"))
+    except Exception:                                     # noqa: BLE001
+        _M540_E2E_SNAP_PRESERVED = False
+check("M540 复审 P2-6：daily_hunt.run(offline=True) 端到端保护根产物并落快照",
+      (_M540_E2E_RUN["daily"].get("root_preserved"),
+       _M540_E2E_MD.read_text(encoding="utf-8") == "ORIGINAL ROOT REPORT\n",
+       _M540_E2E_JSON.read_text(encoding="utf-8") == _M540_E2E_PREV,
+       _M540_E2E_SNAP.is_file(), _M540_E2E_SNAP_PRESERVED),
+      (True, True, True, True, True))
 
 check("M148：失败清单为空", len(FAILS), 0)
 

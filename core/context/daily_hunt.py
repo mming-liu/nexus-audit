@@ -715,6 +715,28 @@ def _prune_snapshots(base: Path, keep: int = 30) -> None:
                 pass
 
 
+def _should_preserve_root(json_path: Path, *, today: str,
+                          offline: bool, scanned: int) -> bool:
+    """M540：离线空转（offline=True 且 scanned=0）禁止覆盖同日已有告警或实扫的根产物。"""
+    if not offline or int(scanned or 0) > 0:
+        return False
+    if not json_path.is_file():
+        return False
+    try:
+        prev = json.loads(json_path.read_text(encoding="utf-8"))
+    except Exception:                                         # noqa: BLE001
+        return False
+    if not isinstance(prev, dict):
+        return False
+    prev_day = str(prev.get("generated_at") or "")[:10]
+    if not today or prev_day != today:
+        return False
+    prev_summary = prev.get("summary") if isinstance(prev.get("summary"), dict) else {}
+    prev_daily = prev.get("daily") if isinstance(prev.get("daily"), dict) else {}
+    return bool(prev_summary.get("needs_review") is True
+                or int(prev_daily.get("scanned") or 0) > 0)
+
+
 def run(*, languages=("java", "python", "solidity"), days: int = 14,
         limit: int = 10, min_stars: int = 150, max_stars: int = 10000,
         max_roots: int = 5, state_path: Path | str | None = None,
@@ -1081,8 +1103,15 @@ def run(*, languages=("java", "python", "solidity"), days: int = 14,
     _snap_json = _snap_base / f"{_snap_stem}_daily_hunt.json"
     daily_meta["run_snapshot"] = str(_snap_report)
 
+    _preserve_root = _should_preserve_root(
+        json_path, today=finished[:10], offline=bool(offline),
+        scanned=int(daily_meta.get("scanned") or 0))
+    daily_meta["root_preserved"] = _preserve_root
+    _out_report = _snap_report if _preserve_root else report
+    _out_json = _snap_json if _preserve_root else json_path
+
     live_hunt_report.write_outputs(
-        records, report, json_path, packs_dir, generated_at=finished,
+        records, _out_report, _out_json, packs_dir, generated_at=finished,
         header_extra=_header(ledger, scout, days=days, languages=lang_list,
                              evicted=evicted, summary=summary,
                              blocked=blocked, cooldown_days=cooldown_days,
@@ -1098,8 +1127,9 @@ def run(*, languages=("java", "python", "solidity"), days: int = 14,
                        "needs_review": _review["needs_review"],
                        "needs_review_reasons": list(_review["reasons"])})
     try:
-        shutil.copyfile(report, _snap_report)
-        shutil.copyfile(json_path, _snap_json)
+        if not _preserve_root:
+            shutil.copyfile(report, _snap_report)
+            shutil.copyfile(json_path, _snap_json)
         _prune_snapshots(_snap_base)
     except OSError:
         daily_meta["run_snapshot"] = ""

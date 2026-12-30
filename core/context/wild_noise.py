@@ -1677,6 +1677,194 @@ def upload_guard_scope(repo_root: Path | None, src: str, unit: str) -> str:
     return entry + "\n" + hop1_text + "\n" + "\n".join(hop2.values())
 
 
+_PY_AUTH_MW_NAME_RE = re.compile(
+    r"(?:Auth|Secret|Token|ApiKey|Security|Guard|Verify)", re.I)
+_PY_NON_AUTH_MW_RE = re.compile(
+    r"(?:CORS|Log|Trace|Metric|GZip|TrustedHost|RateLimit|Compression)", re.I)
+_PY_MW_REJECT_RE = re.compile(r"\b(?:401|403)\b|HTTP_401|HTTP_403")
+_PY_MW_CHECK_RE = re.compile(
+    r"compare_digest|authorization|x-api-key|x-storage-secret|bearer|"
+    r"verify|token|secret|headers", re.I)
+_PY_ASGI_APP_FACTORIES = {"FastAPI", "Starlette"}
+# (app_file, mtime_ns, middleware指纹) -> (是否子服务边界, 是否 fail-closed 鉴权)
+_PY_APP_AUTH_MW_CACHE: dict[tuple, tuple[bool, bool]] = {}
+
+
+def _py_class_snippets(src: str, cls_name: str) -> list[str]:
+    """AST 提取 class <cls_name> 类体代码片段（去注释/文档串，禁止整文件匹配）。"""
+    tree = _py_ast(src)
+    if tree is None:
+        return []
+    out: list[str] = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.ClassDef) and node.name == cls_name):
+            continue
+        for inner in ast.walk(node):
+            body = getattr(inner, "body", None)
+            if (isinstance(body, list) and body
+                    and isinstance(body[0], ast.Expr)
+                    and isinstance(body[0].value, ast.Constant)
+                    and isinstance(body[0].value.value, str)):
+                del body[0]
+        try:
+            out.append(ast.unparse(node))
+        except Exception:                                     # noqa: BLE001
+            continue
+    return out
+
+
+def _mw_impl_is_fail_closed(service_dir: Path, app_src: str, mw_name: str) -> bool:
+    """确认中间件实现类体内包含显式 401/403 拦截与凭据/头校验（防放宽）。"""
+    candidates: list[str] = [app_src]
+    mw_file = service_dir / "middleware.py"
+    if mw_file.is_file():
+        try:
+            candidates.append(mw_file.read_text(encoding="utf-8",
+                                                 errors="ignore"))
+        except OSError:
+            pass
+    mw_dir = service_dir / "middleware"
+    if mw_dir.is_dir():
+        for p in sorted(mw_dir.glob("*.py"))[:20]:
+            try:
+                candidates.append(p.read_text(encoding="utf-8",
+                                              errors="ignore"))
+            except OSError:
+                continue
+    for src in candidates:
+        for snippet in _py_class_snippets(src, mw_name):
+            if (_PY_MW_REJECT_RE.search(snippet)
+                    and _PY_MW_CHECK_RE.search(snippet)):
+                return True
+    return False
+
+
+def _py_registered_middleware_names(src: str) -> list[str]:
+    """AST 提取真实（非注释/字符串）的 `<obj>.add_middleware(Name, ...)` 调用。"""
+    tree = _py_ast(src)
+    if tree is None:
+        return []
+    names: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if not (isinstance(func, ast.Attribute)
+                and func.attr == "add_middleware"):
+            continue
+        if not node.args:
+            continue
+        arg = node.args[0]
+        if isinstance(arg, ast.Name):
+            names.append(arg.id)
+        elif isinstance(arg, ast.Attribute):
+            names.append(arg.attr)
+    return names
+
+
+def _py_defines_asgi_app(src: str) -> bool:
+    """AST 判断是否真实实例化 FastAPI(/Starlette(（子服务边界锚点）。"""
+    tree = _py_ast(src)
+    if tree is None:
+        return False
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Name) and func.id in _PY_ASGI_APP_FACTORIES:
+            return True
+        if (isinstance(func, ast.Attribute)
+                and func.attr in _PY_ASGI_APP_FACTORIES):
+            return True
+    return False
+
+
+def _mw_dependency_fingerprint(service_dir: Path) -> tuple[tuple[str, int], ...]:
+    """middleware.py 与 middleware/*.py 的 (name, mtime_ns) 指纹。"""
+    paths: list[Path] = []
+    mw_file = service_dir / "middleware.py"
+    if mw_file.is_file():
+        paths.append(mw_file)
+    mw_dir = service_dir / "middleware"
+    if mw_dir.is_dir():
+        paths.extend(p for p in sorted(mw_dir.glob("*.py"))[:20]
+                     if p.is_file())
+    items: list[tuple[str, int]] = []
+    for p in paths:
+        try:
+            items.append((p.relative_to(service_dir).as_posix(),
+                          p.stat().st_mtime_ns))
+        except (OSError, ValueError):
+            continue
+    return tuple(items)
+
+
+def _py_app_auth_middleware(repo_root: Path | None, rel_file: str) -> bool:
+    """M540：识别同子服务 FastAPI/Starlette 全局 fail-closed 鉴权中间件。
+
+    例如 caura core-storage-api 的 app.py 注册 RequireStorageSharedSecretMiddleware，
+    所有非健康检查路由统一返回 401。仅注册 CORSMiddleware/LoggingMiddleware 或
+    中间件无 401/403 拒绝逻辑时一律返回 False（防放宽）。
+
+    M540 复审修复：add_middleware 走 AST（忽略注释/字符串）；中间件类体用
+    AST 截取类片段判定；向上遍历遇首个实例化 FastAPI/Starlette 的
+    app.py/main.py 即锁定当前子服务边界并停止，禁止跨子服务穿透。
+    """
+    if repo_root is None or not rel_file:
+        return False
+    try:
+        root = Path(repo_root).resolve()
+        cur = (root / rel_file).resolve().parent
+    except OSError:
+        return False
+    for _ in range(5):
+        if root != cur and root not in cur.parents:
+            break
+        for entry_name in ("app.py", "main.py"):
+            app_file = cur / entry_name
+            if not app_file.is_file():
+                continue
+            try:
+                st = app_file.stat()
+                key = (str(app_file), st.st_mtime_ns,
+                       _mw_dependency_fingerprint(cur))
+            except OSError:
+                continue
+            cached = _PY_APP_AUTH_MW_CACHE.get(key)
+            if cached is not None:
+                boundary, found = cached
+                if found:
+                    return True
+                if boundary:
+                    return False
+                continue
+            try:
+                app_src = app_file.read_text(encoding="utf-8",
+                                             errors="ignore")
+            except OSError:
+                _PY_APP_AUTH_MW_CACHE[key] = (False, False)
+                continue
+            boundary = _py_defines_asgi_app(app_src)
+            found = False
+            for mw_name in _py_registered_middleware_names(app_src):
+                if _PY_NON_AUTH_MW_RE.search(mw_name):
+                    continue
+                if not _PY_AUTH_MW_NAME_RE.search(mw_name):
+                    continue
+                if _mw_impl_is_fail_closed(cur, app_src, mw_name):
+                    found = True
+                    break
+            _PY_APP_AUTH_MW_CACHE[key] = (boundary, found)
+            if found:
+                return True
+            if boundary:
+                return False
+        if cur == root:
+            break
+        cur = cur.parent
+    return False
+
+
 def classify(record: dict, repo_root: Path | None = None) -> dict:
     """判定一条 FRESH 根因是否属于“陌生野仓噪音”。
 
@@ -1756,6 +1944,10 @@ def classify(record: dict, repo_root: Path | None = None) -> dict:
             return {"blocked": True, "code": AUTHZ_CLASS_OR_BASE_GUARD,
                     "reason": ("入口挂有 Depends(...) 鉴权依赖 / WS token 校验 / "
                                "显式 verify_* 守卫")}
+        if _py_app_auth_middleware(repo_root, str(record.get("file") or "")):
+            return {"blocked": True, "code": AUTHZ_CLASS_OR_BASE_GUARD,
+                    "reason": ("同子服务 FastAPI/Starlette 应用注册了全局 fail-closed "
+                               "鉴权中间件（401/403 拦截），非无鉴权裸路由")}
 
     # M435：类级/基类级鉴权注解（AirPower @Permission / Sa-Token @SaCheckLogin /
     # Spring @PreAuthorize / Shiro @RequiresPermissions）。
