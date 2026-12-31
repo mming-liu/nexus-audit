@@ -832,9 +832,50 @@ RADAR_KEYWORDS: tuple[tuple[str, int], ...] = _policy.keyword_weights(
     policy=_policy.load_policy(warn=False))
 # 读/判定语义的方法名不进"高敏写接口"雷达：`hasCreatePermission` 命中
 # `perm` 但它是权限**检查**，不是写接口（CordysCRM 实测），混进来会稀释雷达。
+# M542④：补齐只读名词前缀（nameList/options/assigned* 等）；写动词优先于
+# 只读判定（saveNameList/deleteOptions/assignRole 仍须命中）。
 _RADAR_READ_PREFIX_RE = re.compile(
     r"(?i)^(?:has|is|can|check|get|list|query|view|search|count|find|"
     r"select|read|show|page|preview)")
+_RADAR_READ_NOUN_PREFIX_RE = re.compile(
+    r"^(?:names?(?:List|Options?|Map|Tree|Set|Ids?|Count|$)"
+    r"|options?(?:List|Map|Tree|$)"
+    r"|assigned|selected|tree|details?|info)")
+_RADAR_WRITE_VERBS = (
+    "save", "delete", "remove", "add", "create", "insert", "update", "edit",
+    "modify", "set", "assign", "grant", "revoke", "reset", "import", "export",
+    "upload", "install", "uninstall", "enable", "disable", "change", "clear",
+    "purge", "drop", "sync", "publish", "submit", "approve", "reject",
+    "cancel", "execute", "write", "put", "post", "patch", "bind", "unbind",
+    "register", "unregister", "send", "push", "generate", "refresh", "reload",
+    "apply", "confirm", "pay", "refund", "transfer", "copy", "move", "lock",
+    "unlock", "init", "start", "stop", "restart", "run", "do", "make",
+    "store", "persist", "merge",
+)
+
+
+def _radar_is_write_method(method: str) -> bool:
+    """M542④：方法名以写动词开头（camelCase 词边界）时按写处理。
+
+    词边界用首字母大小写区分：assignRole 命中写动词，assignedList 不命中。
+    """
+    low = method.lower()
+    for verb in _RADAR_WRITE_VERBS:
+        if low.startswith(verb):
+            rest = method[len(verb):]
+            if not rest or not rest[0].islower():
+                return True
+    return False
+
+
+def _radar_is_read_method(method: str) -> bool:
+    """M542④：只读方法 = 读/判定动词前缀或只读名词前缀（写动词优先）。"""
+    if _radar_is_write_method(method):
+        return False
+    if _RADAR_READ_PREFIX_RE.match(method):
+        return True
+    key = method[:1].lower() + method[1:]
+    return bool(_RADAR_READ_NOUN_PREFIX_RE.match(key))
 
 
 def _radar_r90(rec: dict) -> float:
@@ -847,9 +888,12 @@ def _radar_r90(rec: dict) -> float:
 def _radar_weight(rec: dict) -> tuple[int, int]:
     unit = str(rec.get("unit") or "")
     method = unit.rsplit(".", 1)[-1].split("#", 1)[0]
-    if _RADAR_READ_PREFIX_RE.match(method):
+    if _radar_is_read_method(method):
         return 0, 0
-    text = " ".join([unit, *(str(r) for r in (rec.get("routes") or []))]).lower()
+    # M542④：只匹配方法名与路由，不拼类名（SysRoleController 的 role 不得
+    # 污染 nameList / add 等无高敏关键词的方法）。
+    text = " ".join(
+        [method, *(str(r) for r in (rec.get("routes") or []))]).lower()
     hits = [w for kw, w in RADAR_KEYWORDS if kw in text]
     if not hits:
         return 0, 0

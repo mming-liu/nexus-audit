@@ -154,7 +154,15 @@ COUNTS = {"n": 0}
 # 其中正例 4 条、负向反例 8 条）。
 # M541 复审修复（+4：日志中间件 401 比较不误判 1 + dependencies 未解析
 # 星号别名/属性反例 2 + app 导入同子服务模块缓存指纹 1）。
-TIER1_OFFLINE_BASELINE = 2377
+# M542 校准（+20：[379] Shiro 全局链大小写/注释/字符串/无 authc/跨子服务 6 +
+# @CsBatchPermission 及 Cs* 非权限注解反例 2 + 服务层本人归属校验及
+# 普通调用/未传用户/跨子服务反例 6 + Spring Security anyRequest().authenticated()
+# 及 permitAll/注释字符串/跨子服务/仅局部 requestMatchers 角色守卫反例 5 +
+# SaToken 缺 .check 反例 1）。
+# M542 缺口④补修（+10：雷达权重不再拼类名 1 + 只读名词前缀 nameList/options/
+# assignedList 3 + 只读/污染记录不进雷达 1 + 写动词优先 saveNameList/
+# deleteOptions/assignRole/resetNameList 4 + 真写接口 role 仍命中 1）。
+TIER1_OFFLINE_BASELINE = 2407
 
 
 def check(label: str, got, want) -> None:
@@ -18406,6 +18414,589 @@ check("M541复审：security/http_mw.py 改动使 app 导入文件缓存指纹�
        _M541_IMPORT_CACHE_R2.get("blocked"),
        _M541_IMPORT_CACHE_R2.get("code")),
       (False, True, wild_noise.AUTHZ_CLASS_OR_BASE_GUARD))
+
+print("\n[379] M542：Shiro 全局链大小写 / @CsBatchPermission / 服务层本人归属校验 / "
+      "Spring Security anyRequest 全局链")
+_M542_ROOT = Path(_ws_mkdtemp("m542_"))
+
+
+def _m542_mk(name: str, files: dict) -> Path:
+    root = _M542_ROOT / name
+    for rel, text in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+    return root
+
+
+_M542_ORDER_CTRL = (
+    "package app;\n"
+    "@RestController\n"
+    "public class OrderController {\n"
+    "    public void delete(String id) { }\n"
+    "}\n")
+
+# ① Shiro 全局链：小写 filterChainDefinitionMap + authc
+_M542_SHIRO_LOWER = _m542_mk("shiro_lower", {
+    "ShiroConfig.java": (
+        "package app;\n"
+        "public class ShiroConfig {\n"
+        "    public void configure() {\n"
+        "        Map<String, String> filterChainDefinitionMap = "
+        "new LinkedHashMap<>();\n"
+        "        filterChainDefinitionMap.put(\"/**\", \"authc\");\n"
+        "    }\n"
+        "}\n"),
+    "OrderController.java": _M542_ORDER_CTRL,
+})
+_M542_R1 = wild_noise.classify(
+    {"category": "authz", "unit": "OrderController.delete",
+     "file": "OrderController.java"}, _M542_SHIRO_LOWER)
+check("M542：Shiro filterChainDefinitionMap + authc 全局链 → 拦截",
+      (_M542_R1.get("blocked"), _M542_R1.get("code")),
+      (True, wild_noise.AUTHZ_CLASS_OR_BASE_GUARD))
+
+# ① Shiro 全局链：getFilterChainDefinitionMap（大写 F，CordysCRM 形态）
+_M542_SHIRO_GETTER = _m542_mk("shiro_getter", {
+    "ShiroConfig.java": (
+        "package app;\n"
+        "public class ShiroConfig {\n"
+        "    public void configure(ShiroFilterFactoryBean bean) {\n"
+        "        final Map<String, String> chain = "
+        "bean.getFilterChainDefinitionMap();\n"
+        "        chain.put(\"/**\", \"apikey, csrf, authc\");\n"
+        "    }\n"
+        "}\n"),
+    "OrderController.java": _M542_ORDER_CTRL,
+})
+_M542_R2 = wild_noise.classify(
+    {"category": "authz", "unit": "OrderController.delete",
+     "file": "OrderController.java"}, _M542_SHIRO_GETTER)
+check("M542：Shiro getFilterChainDefinitionMap（大写）全局链 → 拦截",
+      (_M542_R2.get("blocked"), _M542_R2.get("code")),
+      (True, wild_noise.AUTHZ_CLASS_OR_BASE_GUARD))
+
+# ① 负向：注释中的链定义不算
+_M542_SHIRO_COMMENT = _m542_mk("shiro_comment", {
+    "ShiroConfig.java": (
+        "package app;\n"
+        "public class ShiroConfig {\n"
+        "    // filterChainDefinitionMap.put(\"/**\", \"authc\");\n"
+        "    /* getFilterChainDefinitionMap(); "
+        "chain.put(\"/**\", \"apikey,csrf,authc\"); */\n"
+        "}\n"),
+    "OrderController.java": _M542_ORDER_CTRL,
+})
+check("M542：注释中的 Shiro 链定义不误认",
+      wild_noise.classify(
+          {"category": "authz", "unit": "OrderController.delete",
+           "file": "OrderController.java"},
+          _M542_SHIRO_COMMENT).get("blocked"), False)
+
+# ① 负向：字符串中的链定义不算
+_M542_SHIRO_STRING = _m542_mk("shiro_string", {
+    "ShiroConfig.java": (
+        "package app;\n"
+        "public class ShiroConfig {\n"
+        "    private String doc = "
+        "\"filterChainDefinitionMap.put(\\\"/**\\\", \\\"authc\\\")\";\n"
+        "}\n"),
+    "OrderController.java": _M542_ORDER_CTRL,
+})
+check("M542：字符串中的 Shiro 链定义不误认",
+      wild_noise.classify(
+          {"category": "authz", "unit": "OrderController.delete",
+           "file": "OrderController.java"},
+          _M542_SHIRO_STRING).get("blocked"), False)
+
+# ① 负向：只有 anon 链、没有 authc 不误认
+_M542_SHIRO_ANON = _m542_mk("shiro_anon", {
+    "ShiroConfig.java": (
+        "package app;\n"
+        "public class ShiroConfig {\n"
+        "    public void configure() {\n"
+        "        Map<String, String> filterChainDefinitionMap = "
+        "new LinkedHashMap<>();\n"
+        "        filterChainDefinitionMap.put(\"/**\", \"anon\");\n"
+        "    }\n"
+        "}\n"),
+    "OrderController.java": _M542_ORDER_CTRL,
+})
+check("M542：Shiro 链只有 anon 无 authc 不误认",
+      wild_noise.classify(
+          {"category": "authz", "unit": "OrderController.delete",
+           "file": "OrderController.java"},
+          _M542_SHIRO_ANON).get("blocked"), False)
+
+# ① 负向：跨子服务不穿透（service-a 的 ShiroConfig 不覆盖 service-b）
+_M542_SHIRO_CROSS = _m542_mk("shiro_cross", {
+    "service-a/pom.xml": "<project/>",
+    "service-a/ShiroConfig.java": (
+        "package a;\n"
+        "public class ShiroConfig {\n"
+        "    public void configure(ShiroFilterFactoryBean bean) {\n"
+        "        Map<String, String> filterChainDefinitionMap = "
+        "bean.getFilterChainDefinitionMap();\n"
+        "        filterChainDefinitionMap.put(\"/**\", \"authc\");\n"
+        "    }\n"
+        "}\n"),
+    "service-b/pom.xml": "<project/>",
+    "service-b/OrderController.java": _M542_ORDER_CTRL,
+})
+check("M542：跨子服务不穿透：service-a 的 Shiro 链不覆盖 service-b",
+      wild_noise.classify(
+          {"category": "authz", "unit": "OrderController.delete",
+           "file": "service-b/OrderController.java"},
+          _M542_SHIRO_CROSS).get("blocked"), False)
+
+# ② @CsBatchPermission 方法守卫
+_M542_CSBATCH = _m542_mk("cs_batch", {
+    "ContractController.java": (
+        "package app;\n"
+        "@RestController\n"
+        "public class ContractController {\n"
+        "    @CsBatchPermission(value = \"contract:delete\", "
+        "resourceId = \"{#ids}\", formType = \"CONTRACT\")\n"
+        "    public void batchDelete(List<String> ids) { }\n"
+        "}\n"),
+})
+_M542_R3 = wild_noise.classify(
+    {"category": "authz", "unit": "ContractController.batchDelete",
+     "file": "ContractController.java"}, _M542_CSBATCH)
+check("M542：@CsBatchPermission 方法守卫 → 拦截",
+      (_M542_R3.get("blocked"), _M542_R3.get("code")),
+      (True, wild_noise.AUTHZ_CLASS_OR_BASE_GUARD))
+
+# ② 负向：任意 Cs* 非权限注解不误认（@CsCustomPermission / @CsBatchPermissionX）
+_M542_CS_OTHER = _m542_mk("cs_other", {
+    "OtherController.java": (
+        "package app;\n"
+        "@RestController\n"
+        "public class OtherController {\n"
+        "    @CsCustomPermission(value = \"x\")\n"
+        "    public void updateOne(String id) { }\n"
+        "    @CsBatchPermissionX(value = \"y\")\n"
+        "    public void updateTwo(String id) { }\n"
+        "}\n"),
+})
+_M542_CS_OTHER_R = (
+    wild_noise.classify(
+        {"category": "authz", "unit": "OtherController.updateOne",
+         "file": "OtherController.java"}, _M542_CS_OTHER).get("blocked"),
+    wild_noise.classify(
+        {"category": "authz", "unit": "OtherController.updateTwo",
+         "file": "OtherController.java"}, _M542_CS_OTHER).get("blocked"))
+check("M542：任意 Cs* 非权限注解（CsCustomPermission/CsBatchPermissionX）不误认",
+      _M542_CS_OTHER_R, (False, False))
+
+# ③ 服务层本人资源归属校验（CordysCRM 形态：helper 比对 createUser + throw FORBIDDEN）
+_M542_OWN_SVC = _m542_mk("own_svc", {
+    "ApprovalCommentController.java": (
+        "package app;\n"
+        "@RestController\n"
+        "public class ApprovalCommentController {\n"
+        "    @Resource\n"
+        "    private ApprovalCommentService approvalCommentService;\n"
+        "    @PostMapping(\"/update\")\n"
+        "    public Object update(ApprovalCommentUpdateRequest request) {\n"
+        "        return approvalCommentService.update(request, "
+        "SessionUtils.getUserId(), OrganizationContext.getOrganizationId());\n"
+        "    }\n"
+        "}\n"),
+    "ApprovalCommentService.java": (
+        "package app;\n"
+        "@Service\n"
+        "public class ApprovalCommentService {\n"
+        "    public ApprovalCommentResponse update("
+        "ApprovalCommentUpdateRequest request, String userId, String orgId) {\n"
+        "        ApprovalComment comment = getOwnComment(request.getId(), "
+        "userId, orgId);\n"
+        "        return load(comment);\n"
+        "    }\n"
+        "    private ApprovalComment getOwnComment(String id, String userId, "
+        "String orgId) {\n"
+        "        ApprovalComment comment = "
+        "extCommentMapper.selectCommentForUpdate(id, orgId);\n"
+        "        if (!Strings.CS.equals(comment.getCreateUser(), userId)) {\n"
+        "            throw OperationFailure.OPERATION_FORBIDDEN.exception("
+        "\"approval.comment.only_creator\");\n"
+        "        }\n"
+        "        return comment;\n"
+        "    }\n"
+        "}\n"),
+})
+_M542_R4 = wild_noise.classify(
+    {"category": "authz", "unit": "ApprovalCommentController.update",
+     "file": "ApprovalCommentController.java"}, _M542_OWN_SVC)
+check("M542：服务层本人资源归属校验（createUser 比对 + 拒绝）→ 拦截",
+      (_M542_R4.get("blocked"), _M542_R4.get("code")),
+      (True, wild_noise.AUTHZ_CLASS_OR_BASE_GUARD))
+
+# ③ 服务层归属校验经 super 父类 helper 生效
+_M542_OWN_SUPER = _m542_mk("own_super", {
+    "FollowUpPlanCommentController.java": (
+        "package app;\n"
+        "@RestController\n"
+        "public class FollowUpPlanCommentController {\n"
+        "    @Resource\n"
+        "    private FollowUpPlanCommentService commentService;\n"
+        "    @GetMapping(\"/delete/{id}\")\n"
+        "    public Object delete(@PathVariable String id) {\n"
+        "        return commentService.delete(id, SessionUtils.getUserId(), "
+        "OrganizationContext.getOrganizationId());\n"
+        "    }\n"
+        "}\n"),
+    "FollowUpPlanCommentService.java": (
+        "package app;\n"
+        "@Service\n"
+        "public class FollowUpPlanCommentService extends "
+        "BaseCommentService<FollowUpPlanComment> {\n"
+        "    @Override\n"
+        "    public FollowUpPlanComment delete(String id, String userId, "
+        "String orgId) {\n"
+        "        return super.delete(id, userId, orgId);\n"
+        "    }\n"
+        "}\n"),
+    "BaseCommentService.java": (
+        "package app;\n"
+        "public abstract class BaseCommentService<C> {\n"
+        "    public C delete(String id, String userId, String orgId) {\n"
+        "        C comment = getAndCheckOwnComment(id, userId, orgId);\n"
+        "        return comment;\n"
+        "    }\n"
+        "    private C getAndCheckOwnComment(String id, String userId, "
+        "String orgId) {\n"
+        "        C comment = get(id, orgId);\n"
+        "        if (!Strings.CS.equals(comment.getCreateUser(), userId)) {\n"
+        "            throw OperationFailure.OPERATION_FORBIDDEN.exception("
+        "\"follow.comment.only_creator\");\n"
+        "        }\n"
+        "        return comment;\n"
+        "    }\n"
+        "}\n"),
+})
+_M542_R5 = wild_noise.classify(
+    {"category": "authz",
+     "unit": "FollowUpPlanCommentController.delete",
+     "file": "FollowUpPlanCommentController.java"}, _M542_OWN_SUPER)
+check("M542：服务层归属校验（super 父类 helper）→ 拦截",
+      (_M542_R5.get("blocked"), _M542_R5.get("code")),
+      (True, wild_noise.AUTHZ_CLASS_OR_BASE_GUARD))
+
+# ③ 负向：普通服务调用（Service 无归属校验）不误认
+_M542_OWN_PLAIN = _m542_mk("own_plain", {
+    "OrderController.java": (
+        "package app;\n"
+        "@RestController\n"
+        "public class OrderController {\n"
+        "    @Resource\n"
+        "    private OrderService orderService;\n"
+        "    @PostMapping(\"/update\")\n"
+        "    public void update(OrderUpdateRequest request) {\n"
+        "        orderService.update(request, SessionUtils.getUserId(), "
+        "OrganizationContext.getOrganizationId());\n"
+        "    }\n"
+        "}\n"),
+    "OrderService.java": (
+        "package app;\n"
+        "@Service\n"
+        "public class OrderService {\n"
+        "    public void update(OrderUpdateRequest request, String userId, "
+        "String orgId) {\n"
+        "        orderMapper.update(request, orgId);\n"
+        "    }\n"
+        "}\n"),
+})
+check("M542：非归属校验的服务层调用不误认",
+      wild_noise.classify(
+          {"category": "authz", "unit": "OrderController.update",
+           "file": "OrderController.java"}, _M542_OWN_PLAIN).get("blocked"),
+      False)
+
+# ③ 负向：服务类别的无关方法里有归属校验，但当前调用路径不到达不误认
+_M542_OWN_HELPER_UNUSED = _m542_mk("own_helper_unused", {
+    "OrderController.java": (
+        "package app;\n"
+        "@RestController\n"
+        "public class OrderController {\n"
+        "    @Resource\n"
+        "    private OrderService orderService;\n"
+        "    @PostMapping(\"/update\")\n"
+        "    public void update(OrderUpdateRequest request) {\n"
+        "        orderService.update(request, SessionUtils.getUserId(), "
+        "OrganizationContext.getOrganizationId());\n"
+        "    }\n"
+        "}\n"),
+    "OrderService.java": (
+        "package app;\n"
+        "@Service\n"
+        "public class OrderService {\n"
+        "    public void update(OrderUpdateRequest request, String userId, "
+        "String orgId) {\n"
+        "        orderMapper.update(request, orgId);\n"
+        "    }\n"
+        "    public void other(String id, String userId) {\n"
+        "        if (!userId.equals(order.getOwner())) {\n"
+        "            throw new RuntimeException(\"FORBIDDEN\");\n"
+        "        }\n"
+        "    }\n"
+        "}\n"),
+})
+check("M542：服务类无关方法的归属校验不在调用路径上不误认",
+      wild_noise.classify(
+          {"category": "authz", "unit": "OrderController.update",
+           "file": "OrderController.java"},
+          _M542_OWN_HELPER_UNUSED).get("blocked"), False)
+
+# ③ 负向：Controller 未把当前登录用户传给 Service 时不当作归属校验
+_M542_OWN_NO_USER_ARG = _m542_mk("own_no_user_arg", {
+    "OrderController.java": (
+        "package app;\n"
+        "@RestController\n"
+        "public class OrderController {\n"
+        "    @Resource\n"
+        "    private OrderService orderService;\n"
+        "    @PostMapping(\"/update\")\n"
+        "    public void update(OrderUpdateRequest request) {\n"
+        "        orderService.update(request);\n"
+        "    }\n"
+        "}\n"),
+    "OrderService.java": (
+        "package app;\n"
+        "@Service\n"
+        "public class OrderService {\n"
+        "    public void update(OrderUpdateRequest request) {\n"
+        "        if (!SessionUtils.getUserId().equals("
+        "order.getCreateUser())) {\n"
+        "            throw new RuntimeException(\"FORBIDDEN\");\n"
+        "        }\n"
+        "        orderMapper.update(request);\n"
+        "    }\n"
+        "}\n"),
+})
+check("M542：Controller 未传当前用户的服务调用不误认",
+      wild_noise.classify(
+          {"category": "authz", "unit": "OrderController.update",
+           "file": "OrderController.java"},
+          _M542_OWN_NO_USER_ARG).get("blocked"), False)
+
+# ③ 负向：跨子服务不穿透（另一子服务的归属校验 Service 不可见）
+_M542_OWN_CROSS = _m542_mk("own_cross", {
+    "services/public_api/controller/OrderController.java": (
+        "package app;\n"
+        "@RestController\n"
+        "public class OrderController {\n"
+        "    @Resource\n"
+        "    private OrderService orderService;\n"
+        "    @PostMapping(\"/update\")\n"
+        "    public void update(OrderUpdateRequest request) {\n"
+        "        orderService.update(request, SessionUtils.getUserId(), "
+        "\"org\");\n"
+        "    }\n"
+        "}\n"),
+    "services/admin/service/OrderService.java": (
+        "package app;\n"
+        "@Service\n"
+        "public class OrderService {\n"
+        "    public void update(OrderUpdateRequest request, String userId, "
+        "String orgId) {\n"
+        "        if (!userId.equals(order.getOwner())) {\n"
+        "            throw new RuntimeException(\"FORBIDDEN\");\n"
+        "        }\n"
+        "    }\n"
+        "}\n"),
+})
+check("M542：跨子服务不穿透：public_api 不解析 admin 子服务的归属校验",
+      wild_noise.classify(
+          {"category": "authz", "unit": "OrderController.update",
+           "file": "services/public_api/controller/OrderController.java"},
+          _M542_OWN_CROSS).get("blocked"), False)
+
+# ⑤ Spring Security anyRequest().authenticated() 全局链
+_M542_SPRING_AUTH = _m542_mk("spring_auth", {
+    "SecurityFilterConfig.java": (
+        "package app;\n"
+        "@Configuration\n"
+        "@EnableWebSecurity\n"
+        "public class SecurityFilterConfig {\n"
+        "    @Bean\n"
+        "    SecurityFilterChain securityFilterChain(HttpSecurity http) "
+        "throws Exception {\n"
+        "        http.authorizeHttpRequests(auth -> auth\n"
+        "                .requestMatchers(permits).permitAll()\n"
+        "                .anyRequest().authenticated());\n"
+        "        return http.build();\n"
+        "    }\n"
+        "}\n"),
+    "SysRoleController.java": (
+        "package app;\n"
+        "@RestController\n"
+        "public class SysRoleController {\n"
+        "    @PostMapping(\"nameList\")\n"
+        "    public Result<List<String>> nameList(@RequestBody "
+        "List<Long> idList) {\n"
+        "        return Result.ok(sysRoleService.getNames(idList));\n"
+        "    }\n"
+        "}\n"),
+})
+_M542_R6 = wild_noise.classify(
+    {"category": "authz", "unit": "SysRoleController.nameList",
+     "file": "SysRoleController.java"}, _M542_SPRING_AUTH)
+check("M542：Spring Security anyRequest().authenticated() 全局链 → 拦截",
+      (_M542_R6.get("blocked"), _M542_R6.get("code")),
+      (True, wild_noise.AUTHZ_CLASS_OR_BASE_GUARD))
+
+# ⑤ 负向：anyRequest().permitAll() 无全局鉴权不误认
+_M542_SPRING_PERMIT = _m542_mk("spring_permit", {
+    "SecurityFilterConfig.java": (
+        "package app;\n"
+        "public class SecurityFilterConfig {\n"
+        "    public void f(HttpSecurity http) {\n"
+        "        http.authorizeHttpRequests(auth -> auth.anyRequest()"
+        ".permitAll());\n"
+        "    }\n"
+        "}\n"),
+    "SysRoleController.java": _M542_ORDER_CTRL,
+})
+check("M542：anyRequest().permitAll() 不误认全局鉴权",
+      wild_noise.classify(
+          {"category": "authz", "unit": "OrderController.delete",
+           "file": "OrderController.java"},
+          _M542_SPRING_PERMIT).get("blocked"), False)
+
+# ⑤ 负向：注释/字符串中的 anyRequest().authenticated() 不误认
+_M542_SPRING_GHOST = _m542_mk("spring_ghost", {
+    "SecurityFilterConfig.java": (
+        "package app;\n"
+        "public class SecurityFilterConfig {\n"
+        "    // http.authorizeHttpRequests(auth -> auth.anyRequest()"
+        ".authenticated());\n"
+        "    private String doc = \".anyRequest().authenticated()\";\n"
+        "}\n"),
+    "SysRoleController.java": _M542_ORDER_CTRL,
+})
+check("M542：注释/字符串中的 anyRequest().authenticated() 不误认",
+      wild_noise.classify(
+          {"category": "authz", "unit": "OrderController.delete",
+           "file": "OrderController.java"},
+          _M542_SPRING_GHOST).get("blocked"), False)
+
+# ⑤ 负向：跨子服务不穿透（service-a 的 SecurityConfig 不覆盖 service-b）
+_M542_SPRING_CROSS = _m542_mk("spring_cross", {
+    "service-a/pom.xml": "<project/>",
+    "service-a/SecurityFilterConfig.java": (
+        "package app;\n"
+        "public class SecurityFilterConfig {\n"
+        "    public void f(HttpSecurity http) {\n"
+        "        http.authorizeHttpRequests(auth -> auth.anyRequest()"
+        ".authenticated());\n"
+        "    }\n"
+        "}\n"),
+    "service-b/pom.xml": "<project/>",
+    "service-b/OrderController.java": _M542_ORDER_CTRL,
+})
+check("M542：跨子服务不穿透：service-a 的 anyRequest 全局链不覆盖 service-b",
+      wild_noise.classify(
+          {"category": "authz", "unit": "OrderController.delete",
+           "file": "service-b/OrderController.java"},
+          _M542_SPRING_CROSS).get("blocked"), False)
+
+# ⑤ 负向：仅局部 requestMatchers 角色守卫（无 anyRequest）不误判为全局链
+_M542_SPRING_LOCAL_ONLY = _m542_mk("spring_local_only", {
+    "SecurityConfig.java": (
+        "package app;\n"
+        "public class SecurityConfig {\n"
+        "    public void f(HttpSecurity http) {\n"
+        "        http.authorizeHttpRequests(auth -> auth\n"
+        "            .requestMatchers(\"/api/admin/**\")"
+        ".hasRole(\"ADMIN\"));\n"
+        "    }\n"
+        "}\n"),
+    "OrderController.java": _M542_ORDER_CTRL,
+})
+check("M542：仅局部 requestMatchers 角色守卫（无 anyRequest）不误判为全局链",
+      wild_noise.classify(
+          {"category": "authz", "unit": "OrderController.delete",
+           "file": "OrderController.java"},
+          _M542_SPRING_LOCAL_ONLY).get("blocked"), False)
+
+# 防放宽：SaToken 项目（缺 .check 的真问题模式）不得被全局链新识别误降噪
+_M542_SATOKEN = _m542_mk("satoken_no_check", {
+    "SaTokenConfigure.java": (
+        "package app;\n"
+        "public class SaTokenConfigure {\n"
+        "    public void addInterceptors(InterceptorRegistry registry) {\n"
+        "        registry.addInterceptor(new SaInterceptor("
+        "handle -> StpUtil.checkLogin()))\n"
+        "                .addPathPatterns(\"/**\");\n"
+        "    }\n"
+        "}\n"),
+    "CourseController.java": (
+        "package app;\n"
+        "@RestController\n"
+        "public class CourseController {\n"
+        "    public void deleteCourse(String id) { }\n"
+        "}\n"),
+})
+check("M542：SaToken 缺 .check 的真未认证接口不被全局链误降噪",
+      wild_noise.classify(
+          {"category": "authz", "unit": "CourseController.deleteCourse",
+           "file": "CourseController.java"}, _M542_SATOKEN).get("blocked"),
+      False)
+
+# ④ 高敏写雷达：类名不得污染关键词；只读名词前缀排除；写动词优先不放过
+def _m542_radar_rec(unit: str, routes: list[str] | None = None) -> dict:
+    return {"repo": "acme/m542", "category": "authz", "unit": unit,
+            "file": f"{unit.split('.')[0]}.java", "line": 10,
+            "status": "UNKNOWN", "noise_code": _lhr360.RADAR_NOISE_CODE,
+            "head_age_days": 1.0, "max_head_age_days": 180,
+            "stale": False,
+            "routes": routes if routes is not None else [unit],
+            "head_commit_date": "2026-12-01", "head_sha": "a" * 40,
+            "permalink": f"https://example.invalid/{unit}"}
+
+
+check("M542④：类名高敏词不污染方法权重（SysRoleController.add → 0）",
+      _lhr360._radar_weight(_m542_radar_rec(
+          "SysRoleController.add", ["/system/test/add"])), (0, 0))
+check("M542④：nameList 只读名词前缀排除（类名/路由含 role 仍 0）",
+      _lhr360._radar_weight(_m542_radar_rec(
+          "SysRoleController.nameList", ["/system/role/nameList"])), (0, 0))
+check("M542④：options 只读名词前缀排除（路由含 role 仍 0）",
+      _lhr360._radar_weight(_m542_radar_rec(
+          "SysRoleController.options", ["/system/role/options"])), (0, 0))
+check("M542④：assigned* 只读名词前缀排除（assignedList → 0）",
+      _lhr360._radar_weight(_m542_radar_rec(
+          "SysRoleController.assignedList",
+          ["/system/role/assignedList"])), (0, 0))
+check("M542④：类名污染与只读方法记录不进入高敏写雷达",
+      _lhr360._radar_rows([
+          _m542_radar_rec("SysRoleController.add", ["/system/test/add"]),
+          _m542_radar_rec("SysRoleController.nameList",
+                          ["/system/role/nameList"]),
+          _m542_radar_rec("SysRoleController.options",
+                          ["/system/role/options"]),
+          _m542_radar_rec("SysRoleController.assignedList",
+                          ["/system/role/assignedList"]),
+      ]), {})
+check("M542④：写动词优先：saveNameList 不被只读排除放过",
+      _lhr360._radar_weight(_m542_radar_rec(
+          "SysRoleController.saveNameList", ["/system/saveNameList"])),
+      (1, 1))
+check("M542④：写动词优先：deleteOptions 仍命中",
+      _lhr360._radar_weight(_m542_radar_rec(
+          "SysRoleController.deleteOptions", ["/system/deleteOptions"])),
+      (3, 1))
+check("M542④：写动词优先：assignRole 仍命中",
+      _lhr360._radar_weight(_m542_radar_rec(
+          "SysRoleController.assignRole", ["/system/assignRole"])), (3, 2))
+check("M542④：写动词优先：resetNameList 仍命中",
+      _lhr360._radar_weight(_m542_radar_rec(
+          "SysRoleController.resetNameList", ["/system/resetNameList"])),
+      (3, 1))
+check("M542④：真写接口的 role 高敏词仍命中（不因类名移除而漏报）",
+      _lhr360._radar_weight(_m542_radar_rec(
+          "SysRoleController.update", ["/system/role/update"])), (3, 1))
 
 check("M148：失败清单为空", len(FAILS), 0)
 

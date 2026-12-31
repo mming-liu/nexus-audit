@@ -210,10 +210,10 @@ def _dev_overlay_compose(rel: str, src: str) -> bool:
 _JAVA_AUTHZ_ANN_RE = re.compile(
     r"@(?:Permission|SaCheckLogin|SaCheckPermission|PreAuthorize|"
     r"RequiresPermissions|RequiresAuthentication|RequiresUser|"
-    r"CsPermission|HasPermission)\b")
+    r"CsPermission|CsBatchPermission|HasPermission)\b")
 _JAVA_METHOD_GUARD_RE = re.compile(
     r"@(?:SaCheckPermission|PreAuthorize|RequiresPermissions|"
-    r"CsPermission|HasPermission)\b")
+    r"CsPermission|CsBatchPermission|HasPermission)\b")
 _JAVA_ANON_ANN_RE = re.compile(
     r"@(?:Anonymous|IgnoreToken|PermitAll)\b|"
     r"@Permission\s*\(\s*authorize\s*=\s*false\s*\)|"
@@ -242,7 +242,7 @@ _JAVA_NON_AUTHZ_ANN_RE = re.compile(
 _JAVA_STD_AUTHZ_ANNS = frozenset({
     "Permission", "SaCheckLogin", "SaCheckPermission", "PreAuthorize",
     "RequiresPermissions", "RequiresAuthentication", "RequiresUser",
-    "CsPermission", "HasPermission",
+    "CsPermission", "CsBatchPermission", "HasPermission",
 })
 # 注解显式关闭校验：`@Auth(required = false)` / `ignore = true` / `skip = true`
 # / `value = false`（ani-rss 的 `@Auth` 就是 `value()` 开关）。
@@ -272,6 +272,456 @@ def _strip_java_comments(text: str) -> str:
     """剥离 Java 行/块注释，保留字符串字面量原样（避免误伤 URL/路径字符串）。"""
     return _JAVA_COMMENT_OR_STR_RE.sub(
         lambda m: m.group(0) if m.group(0)[0] in ('"', "'") else " ", text)
+
+
+# ---------------- M542：Java 全局链（Shiro/Spring Security）/ 服务层本人归属校验 ----------------
+_JAVA_M542_STR_RE = re.compile(r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'")
+_JAVA_SHIRO_IDENT_RE = re.compile(r"\b(?:get)?filterchaindefinitionmap\b", re.I)
+_JAVA_SHIRO_AUTHC_TOKEN_RE = re.compile(r"(?:^|,)\s*authc\s*(?:,|$)", re.I)
+_JAVA_CHAIN_PUT_RE = re.compile(
+    r"\.\s*(?:put|addPathDefinition)\s*\(([^;()]{0,300})\)|"
+    r"\bMap\s*\.\s*(?:of|entry)\s*\(([^;()]{0,300})\)", re.S)
+_JAVA_STR_CONST_RE = re.compile(r"\b([A-Za-z_]\w*)\s*=\s*\"((?:\\.|[^\"\\])*)\"")
+_JAVA_SPRING_ANYREQUEST_AUTH_RE = re.compile(
+    r"\.\s*anyRequest\s*\(\s*\)\s*\.\s*authenticated\s*\(\s*\)")
+# M542：同文件已有 requestMatchers(...).hasRole/hasAuthority 的 URL 前缀
+# 角色守卫时，`.anyRequest().authenticated()` 沿用 M488 的局部前缀语义，
+# 不扩成全仓降噪（保证既有 M488 非 ADMIN 前缀反例等价，方向为防放宽）。
+_JAVA_SEC_ROLE_MATCHER_RE = re.compile(
+    r"requestMatchers\s*\([^)]*\)\s*\.\s*"
+    r"(?:hasRole|hasAnyRole|hasAuthority|hasAnyAuthority)\s*\(")
+_JAVA_M542_BUILD_FILES = ("pom.xml", "build.gradle", "build.gradle.kts",
+                          "settings.gradle", "settings.gradle.kts")
+_JAVA_SINGLE_APP_MEMO: dict[str, bool] = {}
+_JAVA_GLOBAL_FILTER_MEMO: dict[tuple, bool] = {}
+_JAVA_SCOPE_FILE_INDEX_MEMO: dict[str, dict[str, list[Path]]] = {}
+
+
+def _java_strip_to_slots(src: str) -> tuple[str, list[str]]:
+    """M542：把字符串/字符字面量替换成占位符，返回 (code_only, literals)。"""
+    slots: list[str] = []
+
+    def _repl(m):
+        slots.append(m.group(0))
+        return f"\"__S{len(slots) - 1}__\""
+
+    return _JAVA_M542_STR_RE.sub(_repl, src or ""), slots
+
+
+def _java_matching_delim(text: str, open_idx: int, open_ch: str,
+                         close_ch: str) -> int | None:
+    """M542：括号配对（跳过字符串字面量；入参需已剥离注释）。"""
+    depth = 0
+    i = open_idx
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in ('"', "'"):
+            q = ch
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                    continue
+                if text[i] == q:
+                    break
+                i += 1
+            i += 1
+            continue
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return None
+
+
+def _java_has_shiro_global_chain(text: str) -> bool:
+    """M542：Shiro 全局链（filterChainDefinitionMap / getFilterChainDefinitionMap
+    + 真实链项 `...authc...`）。标识符匹配大小写不敏感；注释/字符串里的
+    链定义不认（字符串先占位，只从真实调用实参里取过滤器链）。"""
+    src = _strip_java_comments(text or "")
+    code, slots = _java_strip_to_slots(src)
+    if not _JAVA_SHIRO_IDENT_RE.search(code):
+        return False
+    consts: dict[str, set[str]] = {}
+    for name, val in _JAVA_STR_CONST_RE.findall(src):
+        consts.setdefault(name, set()).add(val)
+    for m in _JAVA_CHAIN_PUT_RE.finditer(code):
+        args = m.group(1) or m.group(2) or ""
+        values: list[str] = []
+        for idx in re.findall(r"__S(\d+)__", args):
+            tok = slots[int(idx)]
+            values.append(tok[1:-1])
+        for ident in re.findall(r"\b[A-Za-z_]\w*\b", args):
+            values.extend(consts.get(ident, ()))
+        if any(_JAVA_SHIRO_AUTHC_TOKEN_RE.search(v) for v in values):
+            return True
+    return False
+
+
+def _java_has_spring_anyrequest_auth(text: str) -> bool:
+    """M542：Spring Security `.anyRequest().authenticated()` 全局链。
+    同一配置里存在 URL 前缀角色守卫（requestMatchers(...).hasRole/...) 时
+    只保留 M488 的局部前缀语义，不视作全仓全局链。"""
+    src = _strip_java_comments(text or "")
+    code, _slots = _java_strip_to_slots(src)
+    if not _JAVA_SPRING_ANYREQUEST_AUTH_RE.search(code):
+        return False
+    if _JAVA_SEC_ROLE_MATCHER_RE.search(code):
+        return False
+    return True
+
+
+def _java_has_global_interceptor(text: str) -> bool:
+    """M542：`.addPathPatterns("/**")` + 鉴权命名 Interceptor（注释/字符串不算）。"""
+    src = _strip_java_comments(text or "")
+    code, slots = _java_strip_to_slots(src)
+    if not re.search(r"\b(?:Auth|Permission|Token|Security)\w*Interceptor\b",
+                     code):
+        return False
+    for m in re.finditer(r"\.\s*addPathPatterns\s*\(([^)]*)\)", code):
+        for idx in re.findall(r"__S(\d+)__", m.group(1)):
+            if slots[int(idx)][1:-1].strip() == "/**":
+                return True
+    return False
+
+
+def _java_repo_single_app(root: Path) -> bool:
+    """M542：仓库是否只有一个生产 @SpringBootApplication（单应用多模块仓）。"""
+    key = str(root)
+    if key in _JAVA_SINGLE_APP_MEMO:
+        return _JAVA_SINGLE_APP_MEMO[key]
+    count = 0
+    scanned = 0
+    for p in root.rglob("*.java"):
+        if any(part in _SCAN_SKIP_DIRS for part in p.parts):
+            continue
+        if "/src/test/" in p.as_posix() or "/Test" in p.as_posix():
+            continue
+        scanned += 1
+        if scanned > 5000:
+            break
+        try:
+            body = p.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if "@SpringBootApplication" in _strip_java_comments(body):
+            count += 1
+            if count >= 2:
+                break
+    ok = count == 1
+    _JAVA_SINGLE_APP_MEMO[key] = ok
+    return ok
+
+
+def _java_scope_root(repo_root: Path, rel: str | None) -> Path:
+    """M542：Java 仓级规则作用域根（防跨子服务穿透）。
+
+    子服务边界：`services/<name>/`、`service-*`/`app-*`/`module-*` 顶层目录，
+    否则最近构建描述符目录；单 @SpringBootApplication 多模块仓（maku-boot
+    的 framework/system 同属一个应用）回到仓库根；无线索时用仓库根。"""
+    root = Path(repo_root)
+    if not rel:
+        return root
+    parts = [x for x in str(rel).replace("\\", "/").split("/") if x]
+    if len(parts) >= 3 and parts[0] in ("services", "service"):
+        cand = root / parts[0] / parts[1]
+        if cand.is_dir():
+            return cand
+    if len(parts) >= 2 and re.match(
+            r"(?i)^(?:services?|apps?|modules?)[-_].+$", parts[0]):
+        cand = root / parts[0]
+        if cand.is_dir():
+            return cand
+    try:
+        cur = (root / rel).resolve().parent
+        rr = root.resolve()
+    except OSError:
+        return root
+    mod: Path | None = None
+    for _ in range(12):
+        if cur != rr and rr not in cur.parents:
+            break
+        if any((cur / name).is_file() for name in _JAVA_M542_BUILD_FILES):
+            mod = cur
+            break
+        if cur == rr:
+            break
+        cur = cur.parent
+    if mod is None or mod == rr:
+        return root
+    if _java_repo_single_app(rr):
+        return root
+    return mod
+
+
+def _java_scope_files(repo_root: Path, rel: str | None) -> list[Path]:
+    scoped = _java_scope_root(Path(repo_root), rel)
+    try:
+        return [p for p in scoped.rglob("*.java")
+                if not any(part in _SCAN_SKIP_DIRS for part in p.parts)]
+    except OSError:
+        return []
+
+
+def _java_scope_file_index(scope_root: Path) -> dict[str, list[Path]]:
+    key = str(scope_root)
+    if key in _JAVA_SCOPE_FILE_INDEX_MEMO:
+        return _JAVA_SCOPE_FILE_INDEX_MEMO[key]
+    index: dict[str, list[Path]] = {}
+    for p in _java_scope_files(scope_root, None):
+        index.setdefault(p.name, []).append(p)
+    _JAVA_SCOPE_FILE_INDEX_MEMO[key] = index
+    return index
+
+
+def _java_find_class_file(scope_root: Path, class_name: str) -> Path | None:
+    name = str(class_name or "").split(".")[-1].split("<")[0].strip()
+    if not name:
+        return None
+    index = _java_scope_file_index(scope_root)
+    cands = index.get(f"{name}.java") or index.get(f"{name}Impl.java") or []
+    if not cands:
+        return None
+    if len(cands) == 1:
+        return cands[0]
+    for p in cands:
+        try:
+            t = p.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if re.search(rf"\bclass\s+{re.escape(name)}\b", t):
+            return p
+    return cands[0]
+
+
+def _java_method_body(src: str, meth: str) -> str | None:
+    """M542：按声明行定位 Java 方法体（返回花括号内文本）。"""
+    if not src or not meth:
+        return None
+    pat = re.compile(
+        r"(?m)^[ \t]*(?:(?:public|protected|private|static|final|synchronized|"
+        r"abstract|default)\s+)*[\w<>\[\],.?]+\s+"
+        rf"{re.escape(meth)}\s*\(")
+    for m in pat.finditer(src):
+        op = m.end() - 1
+        cp = _java_matching_delim(src, op, "(", ")")
+        if cp is None:
+            continue
+        semi = src.find(";", cp + 1)
+        brace = src.find("{", cp + 1)
+        if brace < 0 or (0 <= semi < brace):
+            continue
+        end = _java_matching_delim(src, brace, "{", "}")
+        if end is None:
+            continue
+        return src[brace + 1:end]
+    return None
+
+
+def _java_class_parent(src: str, class_name: str) -> str:
+    m = re.search(
+        rf"\bclass\s+{re.escape(class_name)}\b[^{{]*?\bextends\s+"
+        r"([\w.]+)", src or "")
+    if not m:
+        return ""
+    return m.group(1).split(".")[-1].split("<")[0]
+
+
+def _java_service_method_evidence(scope_root: Path, type_name: str,
+                                  method: str, depth: int = 0,
+                                  seen: set | None = None) -> str:
+    """M542：服务方法可达实现文本（含同类 helper 与 super 父类实现）。"""
+    if depth > 4:
+        return ""
+    key = (type_name, method)
+    seen = seen if seen is not None else set()
+    if key in seen:
+        return ""
+    seen.add(key)
+    f = _java_find_class_file(scope_root, type_name)
+    if f is None:
+        return ""
+    try:
+        raw = f.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return ""
+    src = _strip_java_comments(raw)
+    body = _java_method_body(src, method)
+    if not body:
+        # 接口 + Impl 形态：接口没有方法体时尝试 XxxImpl.java
+        for impl in _java_scope_file_index(scope_root).get(
+                f"{type_name}Impl.java", []):
+            try:
+                impl_raw = impl.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            impl_src = _strip_java_comments(impl_raw)
+            impl_body = _java_method_body(impl_src, method)
+            if impl_body:
+                src = impl_src
+                f = impl
+                body = impl_body
+                break
+    if not body:
+        return ""
+    parts: list[str] = [body]
+    # 同类 helper（裸调用 / this.helper）
+    helper_names = set(re.findall(r"(?<![\w.])([A-Za-z_]\w*)\s*\(", body))
+    helper_names |= set(re.findall(r"\bthis\s*\.\s*([A-Za-z_]\w*)\s*\(", body))
+    for name in helper_names:
+        if name == method:
+            continue
+        sub = _java_service_method_evidence(
+            scope_root, type_name, name, depth + 1, seen)
+        if sub:
+            parts.append(sub)
+    # super.method(...) 跟到父类
+    parent = _java_class_parent(src, f.stem)
+    if parent:
+        for name in set(re.findall(r"\bsuper\s*\.\s*([A-Za-z_]\w*)\s*\(", body)):
+            sub = _java_service_method_evidence(
+                scope_root, parent, name, depth + 1, seen)
+            if sub:
+                parts.append(sub)
+    return "\n".join(parts)
+
+
+_JAVA_OWNER_ACCESS_RE = re.compile(
+    r"\.\s*get(?:CreateUser|CreatorId|Creator|CreatedBy|OwnerId|Owner|"
+    r"CreateBy|Founder)\s*\(\s*\)|"
+    r"\.\s*(?:createUser|creatorId|creator|createdBy|ownerId|owner|createBy)\b")
+_JAVA_USERID_RE = re.compile(
+    r"\b(?:userId|currentUserId|loginUserId|operatorId|operator|uid)\b")
+_JAVA_CURRENT_USER_RE = re.compile(
+    r"(?:SessionUtils|SecurityUtils|SecurityContextHolder|StpUtil|UserContext|"
+    r"LoginUser|AuthContext)\s*\.\s*get\w+\s*\(\s*\)|"
+    r"\b(?:getCurrentUserId|getLoginUserId|currentUserId)\s*\(\s*\)")
+_JAVA_DENY_RE = re.compile(
+    r"\bthrow\b[\s\S]{0,160}?(?:FORBIDDEN|FORBID|OPERATION_FORBIDDEN|DENIED|"
+    r"NO_PERMISSION|UNAUTHORIZED|403|only_creator|not[_ ]owner)|"
+    r"\b(?:sendError|status)\s*\(\s*(?:403|401)|"
+    r"AccessDeniedException|@ResponseStatus\s*\([^)]*FORBIDDEN|"
+    r"无权限|没有权限|仅创建人", re.I)
+
+
+def _java_condition_checks_owner(cond: str) -> bool:
+    """M542：if 条件是否是"当前用户 != 资源创建人/归属人"的反向比较。"""
+    if not cond:
+        return False
+    if not _JAVA_OWNER_ACCESS_RE.search(cond):
+        return False
+    if not (_JAVA_USERID_RE.search(cond) or _JAVA_CURRENT_USER_RE.search(cond)):
+        return False
+    if re.search(r"!\s*[A-Za-z_][\w.]*\s*\.\s*equals(?:IgnoreCase)?\s*\(", cond):
+        return True
+    if "!=" in cond:
+        return True
+    return False
+
+
+def _java_ownership_check_in(text: str) -> bool:
+    """M542：只认「本人资源归属」模式：if(当前用户 != owner/createUser) { throw 拒绝 }。"""
+    code = _strip_java_comments(text or "")
+    for m in re.finditer(r"\bif\s*\(", code):
+        op = m.end() - 1
+        cp = _java_matching_delim(code, op, "(", ")")
+        if cp is None:
+            continue
+        cond = code[op + 1:cp]
+        if not _java_condition_checks_owner(cond):
+            continue
+        j = cp + 1
+        while j < len(code) and code[j].isspace():
+            j += 1
+        if j < len(code) and code[j] == "{":
+            ce = _java_matching_delim(code, j, "{", "}")
+            cons = code[j:(ce + 1 if ce is not None else len(code))]
+        else:
+            semi = code.find(";", j)
+            cons = code[j:(semi + 1 if semi >= 0 else len(code))]
+        if _JAVA_DENY_RE.search(cons):
+            return True
+    return False
+
+
+def _java_split_args(args: str) -> list[str]:
+    out: list[str] = []
+    depth = 0
+    start = 0
+    for i, ch in enumerate(args):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            out.append(args[start:i].strip())
+            start = i + 1
+    tail = args[start:].strip()
+    if tail:
+        out.append(tail)
+    return out
+
+
+def _java_controller_passes_current_user(code: str, args: str) -> bool:
+    aliases: set[str] = set()
+    for m in re.finditer(
+            r"\b(?:String|var|Long|Integer|Object)\s+(\w+)\s*=\s*([^;]+);", code):
+        if _JAVA_CURRENT_USER_RE.search(m.group(2)):
+            aliases.add(m.group(1))
+    for arg in _java_split_args(args):
+        if _JAVA_CURRENT_USER_RE.search(arg):
+            return True
+        if arg.strip() in aliases:
+            return True
+    return False
+
+
+def _java_service_ownership_guard(repo_root: Path | None, rel: str,
+                                  unit: str) -> bool:
+    """M542：Controller 把当前登录用户传给 Service，Service 实现里做本人资源
+    归属校验（当前用户 vs 资源 createUser/owner + 拒绝）。不泛化普通服务调用。"""
+    if repo_root is None or not rel:
+        return False
+    root = Path(repo_root)
+    method = (unit or "").rsplit(".", 1)[-1].split("#")[0]
+    src = _read(root, rel)
+    if not src or not method:
+        return False
+    src = _strip_java_comments(src)
+    body = _java_method_body(src, method)
+    if not body:
+        return False
+    field_types: dict[str, str] = {}
+    for m in re.finditer(
+            r"\b([A-Z][A-Za-z0-9_]*)\s+([a-z][A-Za-z0-9_]*)\s*(?:=[^;]*)?;",
+            src):
+        field_types[m.group(2)] = m.group(1)
+    if not field_types:
+        return False
+    code, _slots = _java_strip_to_slots(body)
+    scope_root = _java_scope_root(root, rel)
+    for m in re.finditer(
+            r"(?:\bthis\s*\.\s*)?\b([a-zA-Z_]\w*)\s*\.\s*"
+            r"([a-zA-Z_]\w*)\s*\(", code):
+        recv, call_meth = m.group(1), m.group(2)
+        typ = field_types.get(recv)
+        if not typ:
+            continue
+        op = m.end() - 1
+        cp = _java_matching_delim(code, op, "(", ")")
+        if cp is None:
+            continue
+        args = code[op + 1:cp]
+        if not _java_controller_passes_current_user(code, args):
+            continue
+        evidence = _java_service_method_evidence(scope_root, typ, call_meth)
+        if evidence and _java_ownership_check_in(evidence):
+            return True
+    return False
 
 
 _JAVA_SATOKEN_ADMIN_ARR_RE = re.compile(
@@ -459,21 +909,43 @@ def _repo_has_authz_framework(repo_root: Path) -> bool:
     return False
 
 
-def _repo_has_global_auth_filter(repo_root: Path) -> bool:
-    """M449：Shiro/Spring 全局鉴权链（filterChainDefinitionMap + authc、
-    或 addPathPatterns(\"/**\") + 鉴权 interceptor）。"""
-    for p in repo_root.rglob("*.java"):
+def _repo_has_global_auth_filter(repo_root: Path,
+                                 rel: str | None = None) -> bool:
+    """M449/M542：Shiro/Spring 全局鉴权链（filterChainDefinitionMap（含
+    getFilterChainDefinitionMap） + authc、Spring Security
+    anyRequest().authenticated()、或 addPathPatterns("/**") + 鉴权 interceptor）。
+    注释/字符串里的链定义不算；作用域限制在同子服务边界内。"""
+    scope_root = _java_scope_root(Path(repo_root), rel)
+    files = _java_scope_files(Path(repo_root), rel)
+    sig_parts: list[tuple[str, int, int]] = []
+    for p in files:
+        try:
+            st = p.stat()
+            sig_parts.append((str(p), st.st_mtime_ns, st.st_size))
+        except OSError:
+            continue
+    cache_key = (str(scope_root), tuple(sig_parts))
+    if cache_key in _JAVA_GLOBAL_FILTER_MEMO:
+        return _JAVA_GLOBAL_FILTER_MEMO[cache_key]
+    found = False
+    for p in files:
         try:
             text = p.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
-        if "filterChainDefinitionMap" in text and "authc" in text:
-            return True
-        if ('addPathPatterns("/**")' in text
-                and re.search(r"(?:Auth|Permission|Token|Security)\w*Interceptor",
-                              text)):
-            return True
-    return False
+        low = text.lower()
+        if ("filterchaindefinitionmap" in low
+                and _java_has_shiro_global_chain(text)):
+            found = True
+            break
+        if "anyrequest" in low and _java_has_spring_anyrequest_auth(text):
+            found = True
+            break
+        if "addpathpatterns" in low and _java_has_global_interceptor(text):
+            found = True
+            break
+    _JAVA_GLOBAL_FILTER_MEMO[cache_key] = found
+    return found
 
 
 _PY_AUTH_DEP_STRONG = frozenset({
@@ -997,8 +1469,12 @@ def _java_authz_class_guard(repo_root: Path | None, rel: str,
         for _ann in _java_custom_authz_anns(_anns_all):
             if _repo_enforces_custom_ann(repo_root, _ann):
                 return True
-    # M449：仓级全局鉴权链（Shiro authc / 全路径 interceptor）覆盖所有入口。
-    if _repo_has_global_auth_filter(Path(repo_root)):
+    # M449/M542：仓级全局鉴权链（Shiro authc / Spring Security anyRequest /
+    # 全路径 interceptor）覆盖同子服务内所有入口。
+    if _repo_has_global_auth_filter(Path(repo_root), rel):
+        return True
+    # M542：Controller 把当前登录用户传给 Service，Service 做本人资源归属校验。
+    if _java_service_ownership_guard(repo_root, rel, unit):
         return True
     if parent:
         _found_parent = False
