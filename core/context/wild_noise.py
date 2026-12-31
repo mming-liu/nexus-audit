@@ -340,8 +340,10 @@ def _java_matching_delim(text: str, open_idx: int, open_ch: str,
 
 def _java_has_shiro_global_chain(text: str) -> bool:
     """M542：Shiro 全局链（filterChainDefinitionMap / getFilterChainDefinitionMap
-    + 真实链项 `...authc...`）。标识符匹配大小写不敏感；注释/字符串里的
-    链定义不认（字符串先占位，只从真实调用实参里取过滤器链）。"""
+    + 真实全局链项 `/**` -> `...authc...`）。标识符匹配大小写不敏感；
+    注释/字符串里的链定义不认（字符串先占位，只从真实调用实参里取过滤器链）。
+    M542 复审：按 (路径, 过滤器) 成对解析，仅 `/**` 映射到 authc/... 才算
+    全局鉴权；局部路径 authc + 全局 `/**` anon 不误认。"""
     src = _strip_java_comments(text or "")
     code, slots = _java_strip_to_slots(src)
     if not _JAVA_SHIRO_IDENT_RE.search(code):
@@ -349,16 +351,30 @@ def _java_has_shiro_global_chain(text: str) -> bool:
     consts: dict[str, set[str]] = {}
     for name, val in _JAVA_STR_CONST_RE.findall(src):
         consts.setdefault(name, set()).add(val)
-    for m in _JAVA_CHAIN_PUT_RE.finditer(code):
-        args = m.group(1) or m.group(2) or ""
+
+    def _values(expr: str) -> list[str]:
         values: list[str] = []
-        for idx in re.findall(r"__S(\d+)__", args):
+        for idx in re.findall(r"__S(\d+)__", expr):
             tok = slots[int(idx)]
             values.append(tok[1:-1])
-        for ident in re.findall(r"\b[A-Za-z_]\w*\b", args):
+        for ident in re.findall(r"\b[A-Za-z_]\w*\b", expr):
             values.extend(consts.get(ident, ()))
-        if any(_JAVA_SHIRO_AUTHC_TOKEN_RE.search(v) for v in values):
-            return True
+        return values
+
+    for m in _JAVA_CHAIN_PUT_RE.finditer(code):
+        args = m.group(1) or m.group(2) or ""
+        parts = _java_split_args(args)
+        if m.group(1) is not None:
+            pairs = [(parts[0], parts[1])] if len(parts) >= 2 else []
+        else:
+            pairs = [(parts[i], parts[i + 1])
+                     for i in range(0, len(parts) - 1, 2)]
+        for key_expr, val_expr in pairs:
+            if "/**" not in _values(key_expr):
+                continue
+            if any(_JAVA_SHIRO_AUTHC_TOKEN_RE.search(v)
+                   for v in _values(val_expr)):
+                return True
     return False
 
 
@@ -618,7 +634,9 @@ def _java_condition_checks_owner(cond: str) -> bool:
         return False
     if re.search(r"!\s*[A-Za-z_][\w.]*\s*\.\s*equals(?:IgnoreCase)?\s*\(", cond):
         return True
-    if "!=" in cond:
+    # M542 复审：剥离 != null / null != 判空，避免把 null 检查误当归属比较。
+    stripped = re.sub(r"\bnull\s*!=|!=\s*null\b", "", cond)
+    if "!=" in stripped:
         return True
     return False
 

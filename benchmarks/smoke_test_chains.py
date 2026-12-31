@@ -162,7 +162,9 @@ COUNTS = {"n": 0}
 # M542 缺口④补修（+10：雷达权重不再拼类名 1 + 只读名词前缀 nameList/options/
 # assignedList 3 + 只读/污染记录不进雷达 1 + 写动词优先 saveNameList/
 # deleteOptions/assignRole/resetNameList 4 + 真写接口 role 仍命中 1）。
-TIER1_OFFLINE_BASELINE = 2407
+# M542 复审补修（+6：Shiro 局部路径 authc + 全局 /** anon 反例 1 + 雷达
+# treeSave/treeDelete/infoUpdate/assignedDelete 4 + !=null 判空归属反例 1）。
+TIER1_OFFLINE_BASELINE = 2413
 
 
 def check(label: str, got, want) -> None:
@@ -18856,7 +18858,7 @@ _M542_SPRING_PERMIT = _m542_mk("spring_permit", {
         ".permitAll());\n"
         "    }\n"
         "}\n"),
-    "SysRoleController.java": _M542_ORDER_CTRL,
+    "OrderController.java": _M542_ORDER_CTRL,
 })
 check("M542：anyRequest().permitAll() 不误认全局鉴权",
       wild_noise.classify(
@@ -18873,7 +18875,7 @@ _M542_SPRING_GHOST = _m542_mk("spring_ghost", {
         ".authenticated());\n"
         "    private String doc = \".anyRequest().authenticated()\";\n"
         "}\n"),
-    "SysRoleController.java": _M542_ORDER_CTRL,
+    "OrderController.java": _M542_ORDER_CTRL,
 })
 check("M542：注释/字符串中的 anyRequest().authenticated() 不误认",
       wild_noise.classify(
@@ -18997,6 +18999,78 @@ check("M542④：写动词优先：resetNameList 仍命中",
 check("M542④：真写接口的 role 高敏词仍命中（不因类名移除而漏报）",
       _lhr360._radar_weight(_m542_radar_rec(
           "SysRoleController.update", ["/system/role/update"])), (3, 1))
+
+# 复审补修 P1-2：名词前缀 + 写动词不得落入只读分支（先红后绿）
+check("M542④ 复审：treeSave 不被只读排除放过",
+      _lhr360._radar_weight(_m542_radar_rec(
+          "SysRoleController.treeSave", ["/system/role/treeSave"])), (3, 2))
+check("M542④ 复审：treeDelete 不被只读排除放过",
+      _lhr360._radar_weight(_m542_radar_rec(
+          "SysRoleController.treeDelete", ["/system/role/treeDelete"])),
+      (3, 2))
+check("M542④ 复审：infoUpdate 不被只读排除放过",
+      _lhr360._radar_weight(_m542_radar_rec(
+          "SysRoleController.infoUpdate", ["/system/role/infoUpdate"])),
+      (3, 1))
+check("M542④ 复审：assignedDelete 不被只读排除放过",
+      _lhr360._radar_weight(_m542_radar_rec(
+          "SysRoleController.assignedDelete",
+          ["/system/role/assignedDelete"])), (3, 3))
+
+# 复审补修 P1-1：Shiro 局部路径 authc + 全局 /** anon 不得误认全局链
+_M542_SHIRO_LOCAL_AUTHC = _m542_mk("shiro_local_authed_global_anon", {
+    "ShiroConfig.java": (
+        "package app;\n"
+        "public class ShiroConfig {\n"
+        "    public void configure() {\n"
+        "        Map<String, String> filterChainDefinitionMap = "
+        "new LinkedHashMap<>();\n"
+        "        filterChainDefinitionMap.put(\"/admin/**\", \"authc\");\n"
+        "        filterChainDefinitionMap.put(\"/**\", \"anon\");\n"
+        "    }\n"
+        "}\n"),
+    "OrderController.java": _M542_ORDER_CTRL,
+})
+check("M542 复审：Shiro 仅局部路径 authc + 全局 /** anon 不误认全局鉴权",
+      wild_noise.classify(
+          {"category": "authz", "unit": "OrderController.delete",
+           "file": "OrderController.java"},
+          _M542_SHIRO_LOCAL_AUTHC).get("blocked"), False)
+
+# 复审补修 P2-1：仅 != null 判空 + 拒绝语句不得误判本人归属校验
+_M542_OWN_NULL_ONLY = _m542_mk("own_null_only", {
+    "CommentController.java": (
+        "package app;\n"
+        "@RestController\n"
+        "public class CommentController {\n"
+        "    @Resource\n"
+        "    private CommentService commentService;\n"
+        "    @PostMapping(\"/lock\")\n"
+        "    public Object lock(String id) {\n"
+        "        return commentService.lock(id, SessionUtils.getUserId());\n"
+        "    }\n"
+        "}\n"),
+    "CommentService.java": (
+        "package app;\n"
+        "@Service\n"
+        "public class CommentService {\n"
+        "    public Object lock(String id, String userId) {\n"
+        "        Comment comment = get(id);\n"
+        "        if (comment.getCreateUser() != null && userId != null) {\n"
+        "            if (comment.isLocked()) {\n"
+        "                throw OperationFailure.OPERATION_FORBIDDEN."
+        "exception(\"locked\");\n"
+        "            }\n"
+        "        }\n"
+        "        return comment;\n"
+        "    }\n"
+        "}\n"),
+})
+check("M542 复审：仅 != null 判空 + 拒绝语句不误判本人归属校验",
+      wild_noise.classify(
+          {"category": "authz", "unit": "CommentController.lock",
+           "file": "CommentController.java"},
+          _M542_OWN_NULL_ONLY).get("blocked"), False)
 
 check("M148：失败清单为空", len(FAILS), 0)
 

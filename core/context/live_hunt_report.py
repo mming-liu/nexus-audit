@@ -838,9 +838,12 @@ _RADAR_READ_PREFIX_RE = re.compile(
     r"(?i)^(?:has|is|can|check|get|list|query|view|search|count|find|"
     r"select|read|show|page|preview)")
 _RADAR_READ_NOUN_PREFIX_RE = re.compile(
-    r"^(?:names?(?:List|Options?|Map|Tree|Set|Ids?|Count|$)"
-    r"|options?(?:List|Map|Tree|$)"
-    r"|assigned|selected|tree|details?|info)")
+    r"^(?:names?(?:List|Options?|Map|Tree|Set|Ids?|Count|Page|View|Nodes?|"
+    r"Data|Users?|Roles?)?$"
+    r"|options?(?:List|Map|Tree)?$"
+    r"|(?:assigned|selected|tree|details?|info)"
+    r"(?:List|Options?|Map|Tree|Set|Ids?|Count|Page|View|Nodes?|Data|"
+    r"Users?|Roles?)?$)")
 _RADAR_WRITE_VERBS = (
     "save", "delete", "remove", "add", "create", "insert", "update", "edit",
     "modify", "set", "assign", "grant", "revoke", "reset", "import", "export",
